@@ -326,6 +326,8 @@ struct DavView {
     url: String,
     username: String,
     has_password: bool,
+    folder: bool,
+    auto_sync: bool,
 }
 
 #[tauri::command]
@@ -336,6 +338,8 @@ fn dav_config(store: State<Store>) -> Result<Option<DavView>> {
         url: settings.dav.url.clone(),
         username: settings.dav.username.clone(),
         has_password: !settings.dav.password.is_empty(),
+        folder: settings.dav.folder,
+        auto_sync: settings.auto_sync,
     }))
 }
 
@@ -352,10 +356,10 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn settings_for(store: &Store, key: &Key, mut dav: Dav, keep_password: bool) -> Result<Settings> {
-    dav.url = dav.url.trim().to_owned();
-    let previous = store
-        .load_settings(key)?
-        .filter(|old| old.dav.url == dav.url);
+    dav::normalize(&mut dav)?;
+    let previous = store.load_settings(key)?.filter(|old| {
+        old.dav.url == dav.url && old.dav.folder == dav.folder && old.dav.username == dav.username
+    });
     if keep_password && dav.password.is_empty() {
         if let Some(old) = previous
             .as_ref()
@@ -365,9 +369,53 @@ fn settings_for(store: &Store, key: &Key, mut dav: Dav, keep_password: bool) -> 
         }
     }
     Ok(Settings {
+        auto_sync: previous.as_ref().is_some_and(|old| old.auto_sync),
         dav,
         base: previous.and_then(|old| old.base),
     })
+}
+
+#[tauri::command]
+async fn save_dav_config(
+    app: AppHandle,
+    dav: Dav,
+    keep_password: bool,
+    auto_sync: bool,
+) -> Result<()> {
+    blocking(move || save_config(&app.state::<Store>(), dav, keep_password, auto_sync)).await
+}
+
+fn save_config(store: &Store, dav: Dav, keep_password: bool, auto_sync: bool) -> Result<()> {
+    let _sync = store
+        .sync
+        .try_lock()
+        .map_err(|_| "同步正在进行，请稍后重试")?;
+    let guard = store.session()?;
+    let session = unlocked(&guard)?;
+    let mut settings = settings_for(store, &session.key, dav, keep_password)?;
+    settings.auto_sync = auto_sync;
+    store.save_settings(&session.key, &settings)
+}
+
+#[tauri::command]
+async fn auto_sync_dav(app: AppHandle) -> Result<Option<SyncResult>> {
+    blocking(move || auto_sync_saved(&app.state::<Store>())).await
+}
+
+fn auto_sync_saved(store: &Store) -> Result<Option<SyncResult>> {
+    let _sync = store
+        .sync
+        .try_lock()
+        .map_err(|_| "同步正在进行，请稍后重试")?;
+    let dav = {
+        let guard = store.session()?;
+        let session = unlocked(&guard)?;
+        match store.load_settings(&session.key)? {
+            Some(settings) if settings.auto_sync => settings.dav.clone(),
+            _ => return Ok(None),
+        }
+    };
+    sync_locked(store, dav, false, None, true).map(Some)
 }
 
 #[tauri::command]
@@ -385,7 +433,10 @@ fn test_connection(store: &Store, dav: Dav, keep_password: bool) -> Result<Strin
         )
     };
     let remote = WebDav::new(&settings.dav)?.get()?;
-    let _session = store.active_session(id)?;
+    let guard = store.active_session(id)?;
+    if let Some(remote) = &remote {
+        validate_remote(unlocked(&guard)?, &remote.bytes)?;
+    }
     Ok(if remote.is_some() {
         "连接成功，找到远端文件"
     } else {
@@ -429,6 +480,24 @@ fn sync_action(local: [u8; 32], remote: Option<[u8; 32]>, base: Option<[u8; 32]>
     }
 }
 
+fn validate_remote(session: &Session, bytes: &[u8]) -> Result<Vault> {
+    let salt = vault::salt(VAULT_MAGIC, bytes)
+        .map_err(|_| "远端内容不是有效的 KeyBox 保险库，请检查地址和文件格式")?;
+    if salt != session.key.salt {
+        return Err(
+            "远端是另一座保险库，请使用连接已有保险库并输入远端主密码，或选择新的同步文件夹".into(),
+        );
+    }
+    let opened: Vault = session
+        .key
+        .open(VAULT_MAGIC, bytes)
+        .map_err(|_| "远端保险库验证失败，文件可能损坏，请从备份恢复")?;
+    if opened.id != session.vault.id {
+        return Err("远端文件属于另一座保险库，请检查同步地址".into());
+    }
+    Ok(opened)
+}
+
 #[tauri::command]
 async fn sync_dav(
     app: AppHandle,
@@ -449,6 +518,16 @@ fn sync_store(
         .sync
         .try_lock()
         .map_err(|_| "同步正在进行，请稍后重试")?;
+    sync_locked(store, dav, keep_password, resolution, false)
+}
+
+fn sync_locked(
+    store: &Store,
+    dav: Dav,
+    keep_password: bool,
+    resolution: Option<Resolution>,
+    automatic: bool,
+) -> Result<SyncResult> {
     let (mut settings, local, id) = {
         let guard = store.session()?;
         let session = unlocked(&guard)?;
@@ -467,16 +546,12 @@ fn sync_store(
     }
     let remote_hash = remote.as_ref().map(|remote| hash(&remote.bytes));
     if let Some(remote) = &remote {
-        let session = unlocked(&guard)?;
-        let opened: Vault = session
-            .key
-            .open(VAULT_MAGIC, &remote.bytes)
-            .map_err(|_| "远端文件无法用当前保险库密钥打开。请检查地址或从解锁页恢复该保险库")?;
-        if opened.id != session.vault.id {
-            return Err("远端文件属于另一座保险库，请检查同步地址".into());
-        }
+        validate_remote(unlocked(&guard)?, &remote.bytes)?;
     }
     let mut action = sync_action(local_hash, remote_hash, settings.base);
+    if automatic && action == SyncAction::Pull {
+        return Err("远端有更新，请打开 WebDAV 同步下载最新版本".into());
+    }
     let mut entries = None;
     if action == SyncAction::Conflict {
         let etag = remote.as_ref().and_then(|remote| remote.etag.as_deref());
@@ -566,7 +641,8 @@ async fn restore_dav(app: AppHandle, dav: Dav, password: String) -> Result<Vec<S
     blocking(move || restore_store(&app.state::<Store>(), dav, &password)).await
 }
 
-fn restore_store(store: &Store, dav: Dav, password: &str) -> Result<Vec<Summary>> {
+fn restore_store(store: &Store, mut dav: Dav, password: &str) -> Result<Vec<Summary>> {
+    dav::normalize(&mut dav)?;
     let _sync = store
         .sync
         .try_lock()
@@ -596,6 +672,7 @@ fn install_restored(
     store.save_settings(
         &key,
         &Settings {
+            auto_sync: false,
             dav,
             base: Some(hash(bytes)),
         },
@@ -612,6 +689,108 @@ fn install_restored(
         vault,
     });
     Ok(list)
+}
+
+#[tauri::command]
+async fn connect_remote(
+    app: AppHandle,
+    dav: Dav,
+    keep_password: bool,
+    password: String,
+    auto_sync: bool,
+    confirmed: bool,
+) -> Result<SyncResult> {
+    let password = Zeroizing::new(password);
+    blocking(move || {
+        connect_store(
+            &app.state::<Store>(),
+            dav,
+            keep_password,
+            &password,
+            auto_sync,
+            confirmed,
+        )
+    })
+    .await
+}
+
+fn connect_store(
+    store: &Store,
+    dav: Dav,
+    keep_password: bool,
+    password: &str,
+    auto_sync: bool,
+    confirmed: bool,
+) -> Result<SyncResult> {
+    if !confirmed {
+        return Err("请先确认备份本地并连接远端保险库".into());
+    }
+    let _sync = store
+        .sync
+        .try_lock()
+        .map_err(|_| "同步正在进行，请稍后重试")?;
+    let (mut settings, id, local) = {
+        let guard = store.session()?;
+        let session = unlocked(&guard)?;
+        (
+            settings_for(store, &session.key, dav, keep_password)?,
+            session.id,
+            vault::read(&store.vault())?,
+        )
+    };
+    let remote = WebDav::new(&settings.dav)?
+        .get()?
+        .ok_or("远端保险库不存在")?;
+    let key = Key::derive(password, vault::salt(VAULT_MAGIC, &remote.bytes)?)?;
+    let vault: Vault = key.open(VAULT_MAGIC, &remote.bytes)?;
+    let mut guard = store.active_session(id)?;
+    if hash(&vault::read(&store.vault())?) != hash(&local) {
+        return Err("本地保险库在同步期间发生变化，请重新同步".into());
+    }
+    // Keep encrypted copies before switching keys; the old password still opens them.
+    vault::write(
+        &store.dir.join(format!("local-{}.keybox", Uuid::new_v4())),
+        &local,
+    )?;
+    let old_settings = if exists(&store.settings())? {
+        Some(vault::read(&store.settings())?)
+    } else {
+        None
+    };
+    if let Some(bytes) = &old_settings {
+        vault::write(
+            &store
+                .dir
+                .join(format!("local-settings-{}.keybox", Uuid::new_v4())),
+            bytes,
+        )?;
+        fs::remove_file(store.settings()).map_err(|_| "无法备份并切换同步设置")?;
+    }
+    if let Err(error) = vault::write(&store.vault(), &remote.bytes) {
+        if let Some(bytes) = &old_settings {
+            let _ = vault::write(&store.settings(), bytes);
+        }
+        return Err(error);
+    }
+    settings.base = Some(hash(&remote.bytes));
+    settings.auto_sync = auto_sync;
+    let entries = Some(summaries(&vault));
+    let message = if store.save_settings(&key, &settings).is_ok() {
+        "已连接远端保险库，原本地保险库已加密备份"
+    } else {
+        "已连接远端保险库，本地已备份；同步设置保存失败，请重新保存设置"
+    };
+    *guard = Some(Session {
+        id: Uuid::new_v4(),
+        key,
+        vault,
+    });
+    Ok(SyncResult {
+        message: message.into(),
+        entries,
+        conflict: None,
+        can_pull: false,
+    })
 }
 
 fn main() {
@@ -647,6 +826,9 @@ fn main() {
             copy_value,
             totp,
             dav_config,
+            save_dav_config,
+            auto_sync_dav,
+            connect_remote,
             test_dav,
             sync_dav,
             restore_dav

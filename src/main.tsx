@@ -7,6 +7,7 @@ import { Brand, Modal } from './components'
 import { Editor, EntryPanel, Generator, Tile } from './EntryPanel'
 import { SyncDialog } from './SyncDialog'
 import { Unlock } from './Unlock'
+import { useAutoSync } from './useAutoSync'
 import { WindowControls } from './WindowControls'
 import { api, blankEntry, category, errorMessage, kindList, kinds, type Entry, type Kind, type Summary } from './model'
 import './style.css'
@@ -77,7 +78,7 @@ function AppContent({ appearance }: { appearance: ReturnType<typeof useAppearanc
   </>
 }
 
-function Workspace({ entries, setEntries, locked, openAppearance }: {
+function Workspace({ entries, setEntries: applyEntries, locked, openAppearance }: {
   entries: Summary[]; setEntries: (entries: Summary[]) => void; locked: () => void; openAppearance: () => void
 }) {
   const { t } = useText()
@@ -91,6 +92,11 @@ function Workspace({ entries, setEntries, locked, openAppearance }: {
   const [deleteError, setDeleteError] = useState('')
   const [notice, setNotice] = useState<{ message: string }>()
   const [syncLabel, setSyncLabel] = useState('')
+  const [syncRevision, setSyncRevision] = useState(0)
+  const alive = useRef(true)
+  useEffect(() => () => { alive.current = false }, [])
+  const setEntries = useCallback((list: Summary[]) => { if (alive.current) applyEntries(list) }, [applyEntries])
+  const autoSync = useAutoSync(entries, syncRevision, Boolean(overlay), setEntries)
   const searchInput = useRef<HTMLInputElement>(null)
   const notify = (message: string) => setNotice({ message })
   const query = search.trim().toLocaleLowerCase()
@@ -221,6 +227,10 @@ function Workspace({ entries, setEntries, locked, openAppearance }: {
           {kindList.map(kind => navItem(kind, t(kinds[kind].label), kinds[kind].icon))}
         </nav>
         <div className="sidebar-bottom">
+          {autoSync.status.message && <div className="sync-status" role="status">
+            <p className={autoSync.status.failed ? 'error' : 'muted'}>{t(autoSync.status.message, { reason: t(autoSync.status.reason) })}</p>
+            {autoSync.status.failed && <button type="button" disabled={autoSync.busy} onClick={autoSync.retry}>{t('重试自动同步')}</button>}
+          </div>}
           <button className="nav-item" onClick={() => setOverlay({ type: 'generator' })}><KeyRound /><span>{t('密码生成器')}</span></button>
           <button className="nav-item" title={t(syncLabel || 'WebDAV 同步')} onClick={() => setOverlay({ type: 'sync' })}>
             <Cloud /><span>{t('WebDAV 同步')}</span>{syncLabel && <i className="sync-dot" />}
@@ -259,7 +269,8 @@ function Workspace({ entries, setEntries, locked, openAppearance }: {
     {overlay?.type === 'edit' && <Editor initial={overlay.entry} isNew={overlay.isNew} save={save} close={() => setOverlay(undefined)} />}
     {overlay?.type === 'generator' && <Generator close={() => setOverlay(undefined)} notify={notify} />}
     {overlay?.type === 'sync' && <SyncDialog close={() => setOverlay(undefined)} replace={setEntries}
-      synced={message => setSyncLabel(message)} />}
+      synced={message => { setSyncLabel(message); setSyncRevision(value => value + 1) }}
+      configured={() => setSyncRevision(value => value + 1)} />}
     {overlay?.type === 'remove' && <Modal title={t('删除条目')} busy={deleting} close={() => setOverlay(undefined)}>
       <div className="dialog-body"><p>{t('确定删除「{title}」？此操作无法撤销。', { title: overlay.entry.title })}</p>
         {deleteError && <p className="error" role="alert">{t(deleteError)}</p>}

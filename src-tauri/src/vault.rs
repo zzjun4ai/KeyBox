@@ -49,6 +49,8 @@ pub struct Vault {
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct Dav {
+    #[serde(default)]
+    pub folder: bool,
     pub url: String,
     pub username: String,
     pub password: String,
@@ -56,6 +58,8 @@ pub struct Dav {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub auto_sync: bool,
     pub dav: Dav,
     pub base: Option<[u8; 32]>,
 }

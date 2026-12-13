@@ -191,19 +191,26 @@ try {
     assert(process.env.KEYBOX_ACCEPTANCE_DAV_URL.startsWith('https://'))
     remoteCollection = `${process.env.KEYBOX_ACCEPTANCE_DAV_URL.replace(/\/$/, '')}/keybox-acceptance-native-${runId}/`
     assert.equal(remoteDirectory('MKCOL'), 201)
-    const dav = { url: `${remoteCollection}vault.keybox`, username: process.env.KEYBOX_ACCEPTANCE_DAV_USER, password: process.env.KEYBOX_ACCEPTANCE_DAV_PASSWORD }
+    const dav = { folder: true, url: `${remoteCollection}keybox/nested/`, username: process.env.KEYBOX_ACCEPTANCE_DAV_USER, password: process.env.KEYBOX_ACCEPTANCE_DAV_PASSWORD }
+    await ipc('save_dav_config', { dav, keepPassword: false, autoSync: false })
     await ipc('test_dav', { dav, keepPassword: false })
     const synced = await ipc('sync_dav', { dav, keepPassword: false, resolution: null })
     assert.equal(synced.conflict, null)
     assert(synced.message.includes('已上传'))
     const same = await ipc('sync_dav', { dav: { ...dav, password: '' }, keepPassword: true, resolution: null })
     assert(same.message.includes('最新版本'))
+    await ipc('save_dav_config', { dav: { ...dav, password: '' }, keepPassword: true, autoSync: true })
+    const saved = await ipc('dav_config')
+    assert(saved.folder && saved.autoSync && saved.hasPassword)
+    await ipc('auto_sync_dav')
+    await ipc('save_dav_config', { dav: { ...dav, password: '' }, keepPassword: true, autoSync: false })
+    assert.equal(await ipc('auto_sync_dav'), null)
     const settings = readFileSync(join(dataDir, 'webdav.keybox'))
     assert.equal(settings.subarray(0, 8).toString(), 'KEYSET01')
     assert(!settings.includes(Buffer.from(dav.password)))
     assert.equal(remoteDirectory('DELETE'), 204)
     remoteCollection = undefined
-    results.push('installed release performs authenticated HTTPS sync with a server lock, reuses encrypted credentials and cleans remote test data')
+    results.push('native HTTPS folder sync creates nested directories, uses write locks and encrypted credentials, persists the auto-upload option and cleans remote test data')
   }
 
   originalClipboard = clipboard()

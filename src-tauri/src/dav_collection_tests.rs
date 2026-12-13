@@ -10,6 +10,7 @@ const COLLECTION: &str = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:propsta
 fn server(steps: Vec<(&'static str, &'static str, &'static str)>) -> (Dav, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let config = Dav {
+        folder: false,
         url: format!(
             "http://{}/dav/new/nested/vault.keybox",
             listener.local_addr().unwrap()
@@ -255,4 +256,39 @@ fn a_remote_file_created_during_directory_setup_is_not_overwritten() {
         .unwrap_err()
         .contains("发生变化"));
     worker.join().unwrap();
+}
+
+#[test]
+fn folder_addresses_resolve_to_one_encrypted_vault_and_preserve_legacy_files() {
+    let mut config = Dav {
+        folder: true,
+        url: "https://example.com/dav/Key%20Box".into(),
+        username: String::new(),
+        password: String::new(),
+    };
+    assert_eq!(
+        endpoint(&config).unwrap().as_str(),
+        "https://example.com/dav/Key%20Box/vault.keybox"
+    );
+    normalize(&mut config).unwrap();
+    assert_eq!(config.url, "https://example.com/dav/Key%20Box/");
+    assert_eq!(
+        endpoint(&config).unwrap().as_str(),
+        "https://example.com/dav/Key%20Box/vault.keybox"
+    );
+    config.folder = false;
+    config.url = "https://example.com/dav/keybox".into();
+    assert_eq!(
+        endpoint(&config).unwrap().as_str(),
+        "https://example.com/dav/keybox"
+    );
+    let legacy: Dav = serde_json::from_str(
+        r#"{"url":"https://example.com/dav/keybox","username":"fixture","password":"fixture"}"#,
+    )
+    .unwrap();
+    assert!(!legacy.folder);
+    assert_eq!(
+        endpoint(&legacy).unwrap().as_str(),
+        "https://example.com/dav/keybox"
+    );
 }

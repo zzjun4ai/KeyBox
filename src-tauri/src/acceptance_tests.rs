@@ -8,9 +8,13 @@ use std::{
 
 const PASSWORD: &str = "KeyBox acceptance password";
 
+#[path = "sync_settings_tests.rs"]
+mod settings_tests;
+
 struct DavServer {
     url: String,
     remote: Arc<Mutex<Option<Vec<u8>>>>,
+    fail_get: Arc<std::sync::atomic::AtomicBool>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -23,6 +27,8 @@ impl DavServer {
         let url = format!("http://{}/vault.keybox", listener.local_addr().unwrap());
         let remote: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
+        let fail_get = Arc::new(AtomicBool::new(false));
+        let failing = fail_get.clone();
         let state = remote.clone();
         let stop = stopped.clone();
         let worker = thread::spawn(move || {
@@ -66,6 +72,10 @@ impl DavServer {
                     locked = false;
                     "204 No Content"
                 } else if request.starts_with("get ") {
+                    if failing.swap(false, Ordering::Relaxed) {
+                        socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        continue;
+                    }
                     match remote.as_ref() {
                         Some(bytes) => {
                             body = bytes.clone();
@@ -112,6 +122,7 @@ impl DavServer {
         Self {
             url,
             remote,
+            fail_get,
             stopped,
             worker: Some(worker),
         }
@@ -360,6 +371,7 @@ fn create(store: &Store) -> Vec<u8> {
 
 fn dav(url: String) -> Dav {
     Dav {
+        folder: false,
         url,
         username: "fixture-user".into(),
         password: "fixture-password".into(),
@@ -649,6 +661,7 @@ fn real_https_webdav_acceptance() {
             .build()
             .unwrap(),
         dav: Dav {
+            folder: false,
             url,
             username: std::env::var("KEYBOX_ACCEPTANCE_DAV_USER").expect("missing test user"),
             password: std::env::var("KEYBOX_ACCEPTANCE_DAV_PASSWORD")
@@ -672,8 +685,8 @@ fn real_https_webdav_acceptance() {
     );
     collection.created = true;
     let mut config = collection.dav.clone();
-    // Only the isolated root exists; the client must create both nested folders.
-    config.url = format!("{}keybox/nested/vault.keybox", collection.dav.url);
+    config.folder = true;
+    config.url = format!("{}keybox/nested/", collection.dav.url);
     let first_dir = tempfile::tempdir().unwrap();
     let second_dir = tempfile::tempdir().unwrap();
     let first = test_store(first_dir.path());
@@ -744,7 +757,7 @@ fn real_https_webdav_acceptance() {
     let conflict = sync_store(&second, config.clone(), false, None).unwrap();
     sync_store(
         &second,
-        config,
+        config.clone(),
         false,
         Some(Resolution {
             token: conflict.conflict.unwrap(),
@@ -768,6 +781,24 @@ fn real_https_webdav_acceptance() {
             .entries
             .is_empty());
     }
+    save_config(&first, config.clone(), false, true).unwrap();
+    add_note(&first, "automatic folder upload");
+    assert!(auto_sync_saved(&first).unwrap().unwrap().conflict.is_none());
+    let third_dir = tempfile::tempdir().unwrap();
+    let third = test_store(third_dir.path());
+    open_store(&third, "third local master password", true).unwrap();
+    add_note(&third, "preserved before connecting");
+    let third_before = vault::read(&third.vault()).unwrap();
+    assert!(connect_store(&third, config.clone(), false, "wrong password", true, true).is_err());
+    assert_eq!(vault::read(&third.vault()).unwrap(), third_before);
+    connect_store(&third, config.clone(), false, PASSWORD, true, true).unwrap();
+    assert_eq!(
+        vault::read(&third.vault()).unwrap(),
+        vault::read(&first.vault()).unwrap()
+    );
+    assert!(backups(&third, "local-")
+        .iter()
+        .any(|path| vault::read(path).unwrap() == third_before));
     assert!(
         collection.delete(),
         "failed to clean up the isolated acceptance directory"

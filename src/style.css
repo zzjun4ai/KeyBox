@@ -43,6 +43,7 @@ kbd { border: 1px solid var(--line); border-radius: 5px; padding: 0 5px; font: 1
 .checkbox { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 
 .brand { display: flex; align-items: center; gap: 10px; font-size: 24px; letter-spacing: -.055em; line-height: 1; }
+.sync-status { padding: 8px 12px; font-size: 12px; overflow-wrap: anywhere; }
 .brand-icon { width: 33px; height: 33px; background: #126b4e; border-radius: 9px; display: grid; place-items: center; }
 .brand-icon img { width: 88%; height: 88%; object-fit: contain; pointer-events: none; }
 .unlock-screen { display: grid; place-items: center; padding: 26px; min-height: 100%; background: radial-gradient(ellipse at 50% 0%, var(--unlock-glow), var(--canvas) 75%); }

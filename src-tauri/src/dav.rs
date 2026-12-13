@@ -22,21 +22,8 @@ pub struct WebDav<'a> {
 
 impl<'a> WebDav<'a> {
     pub fn new(config: &'a Dav) -> Result<Self> {
-        let url = Url::parse(config.url.trim()).map_err(|_| "请输入完整的 WebDAV 文件地址")?;
+        let url = endpoint(config)?;
         let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
-        if !(url.scheme() == "https" || url.scheme() == "http" && loopback)
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || url.path().ends_with('/')
-        {
-            return Err(
-                "请输入 HTTPS 文件地址（如 https://example.com/dav/vault.keybox），凭据单独填写"
-                    .into(),
-            );
-        }
         let builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(6))
@@ -243,6 +230,41 @@ impl<'a> WebDav<'a> {
     }
 }
 
+pub fn normalize(config: &mut Dav) -> Result<()> {
+    let file = endpoint(config)?;
+    config.url = if config.folder {
+        file.join(".").map_err(|_| "WebDAV 地址无效")?.to_string()
+    } else {
+        file.to_string()
+    };
+    Ok(())
+}
+
+fn endpoint(config: &Dav) -> Result<Url> {
+    let mut url = Url::parse(config.url.trim()).map_err(|_| "请输入完整的 WebDAV 地址")?;
+    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
+    if !(url.scheme() == "https" || url.scheme() == "http" && loopback)
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("请输入 HTTPS WebDAV 地址，凭据单独填写".into());
+    }
+    if config.folder {
+        if !url.path().ends_with('/') {
+            url.set_path(&format!("{}/", url.path()));
+        }
+        url.join("vault.keybox")
+            .map_err(|_| "WebDAV 地址无效".into())
+    } else if url.path().ends_with('/') {
+        Err("旧版文件地址必须包含文件名，请改用文件夹地址".into())
+    } else {
+        Ok(url)
+    }
+}
+
 fn is_collection(xml: &str) -> Result<bool> {
     use quick_xml::{
         events::Event,
@@ -406,6 +428,7 @@ mod tests {
             }
         });
         let config = Dav {
+            folder: false,
             url,
             username: "test".into(),
             password: "test".into(),
@@ -436,6 +459,7 @@ mod tests {
         assert!(valid_lock_token("<176000000000000001>"));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let config = Dav {
+            folder: false,
             url: format!("http://{}/vault.keybox", listener.local_addr().unwrap()),
             username: String::new(),
             password: String::new(),

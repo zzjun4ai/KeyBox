@@ -33,10 +33,14 @@ export function PasswordInput({ label, value, setValue, autoComplete = 'off', pl
 export function DavFields({ value, onChange, saved = false }: { value: Dav; onChange: (value: Dav) => void; saved?: boolean }) {
   const { t } = useText()
   return <>
-    <label className="input-label">{t('远端文件地址')}
-      <input type="url" placeholder="https://example.com/dav/vault.keybox" required
+    <label className="input-label">{t(value.folder ? 'WebDAV 文件夹地址' : '旧版保险库文件地址')}
+      <input type="url" placeholder={value.folder ? 'https://example.com/dav/KeyBox/' : 'https://example.com/dav/vault.keybox'} required
         value={value.url} onChange={event => onChange({ ...value, url: event.target.value })} autoComplete="off" />
     </label>
+    <details open={!value.folder}><summary>{t('旧版地址兼容')}</summary>
+      <label className="checkbox"><input type="checkbox" checked={!value.folder}
+        onChange={event => onChange({ ...value, folder: !event.target.checked })} />{t('使用旧版单文件地址')}</label>
+    </details>
     <label className="input-label">{t('用户名')}
       <input value={value.username} onChange={event => onChange({ ...value, username: event.target.value })} autoComplete="off" />
     </label>

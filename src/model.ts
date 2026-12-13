@@ -22,14 +22,14 @@ export type Entry = {
   fields: Field[]; notes: string; updatedAt: number
 }
 export type Summary = Pick<Entry, 'id' | 'title' | 'kind' | 'tags' | 'favorite'> & { subtitle: string }
-export type Dav = { url: string; username: string; password: string }
-export type DavView = Omit<Dav, 'password'> & { hasPassword: boolean }
+export type Dav = { url: string; username: string; password: string; folder: boolean }
+export type DavView = Omit<Dav, 'password'> & { hasPassword: boolean; autoSync: boolean }
 export type Resolution = { token: string; choice: 'local' | 'remote' }
 export type SyncResult = { message: string; entries: Summary[] | null; conflict: string | null; canPull: boolean }
 
 export const kindList = Object.keys(kinds) as Kind[]
 export const category = (kind: string) => Object.hasOwn(kinds, kind) ? kinds[kind as Kind] : kinds.custom
-export const blankDav: Dav = { url: '', username: '', password: '' }
+export const blankDav: Dav = { url: '', username: '', password: '', folder: true }
 export const blankEntry = (kind: Kind): Entry => ({
   id: crypto.randomUUID(),
   title: '',
@@ -51,6 +51,11 @@ export const api = {
   totp: (id: string) => invoke<string>('totp', { id }),
   copy: (value: string, secret = false) => invoke<void>('copy_value', { value, secret }),
   davConfig: () => invoke<DavView | null>('dav_config'),
+  saveDavConfig: (dav: Dav, keepPassword: boolean, autoSync: boolean) =>
+    invoke<void>('save_dav_config', { dav, keepPassword, autoSync }),
+  autoSync: () => invoke<SyncResult | null>('auto_sync_dav'),
+  connectRemote: (dav: Dav, keepPassword: boolean, password: string, autoSync: boolean, confirmed: boolean) =>
+    invoke<SyncResult>('connect_remote', { dav, keepPassword, password, autoSync, confirmed }),
   testDav: (dav: Dav, keepPassword: boolean) => invoke<string>('test_dav', { dav, keepPassword }),
   syncDav: (dav: Dav, keepPassword: boolean, resolution?: Resolution) =>
     invoke<SyncResult>('sync_dav', { dav, keepPassword, resolution }),
