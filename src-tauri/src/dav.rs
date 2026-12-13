@@ -5,6 +5,10 @@ use reqwest::{
 };
 use std::time::Duration;
 
+#[cfg(test)]
+#[path = "dav_collection_tests.rs"]
+mod collection_tests;
+
 pub struct Remote {
     pub bytes: Vec<u8>,
     pub etag: Option<String>,
@@ -84,13 +88,95 @@ impl<'a> WebDav<'a> {
         }
     }
 
-    pub fn put(&self, bytes: Vec<u8>, remote: Option<&Remote>) -> Result<()> {
-        let response = self.auth(self.client.request(reqwest::Method::from_bytes(b"LOCK").unwrap(), self.url.clone())
+    fn lock(&self) -> Result<reqwest::blocking::Response> {
+        self.auth(self.client.request(reqwest::Method::from_bytes(b"LOCK").unwrap(), self.url.clone())
             .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
             .header("Depth", "0")
             .header("Timeout", "Second-120")
             .body(r#"<d:lockinfo xmlns:d="DAV:"><d:lockscope><d:exclusive/></d:lockscope><d:locktype><d:write/></d:locktype></d:lockinfo>"#))
+            .send().map_err(network_error)
+    }
+
+    fn collection_exists(&self, url: &Url) -> Result<bool> {
+        let response = self.auth(self.client.request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), url.clone())
+            .header("Depth", "0")
+            .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+            .body(r#"<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#))
             .send().map_err(network_error)?;
+        match response.status() {
+            StatusCode::NOT_FOUND => Ok(false),
+            StatusCode::MULTI_STATUS => {
+                let bytes = read_limited(response)?;
+                let xml =
+                    std::str::from_utf8(&bytes).map_err(|_| "服务器返回的 WebDAV 目录信息无效")?;
+                if is_collection(xml)? {
+                    Ok(true)
+                } else {
+                    Err("远端父路径不是 WebDAV 文件夹，请检查文件地址".into())
+                }
+            }
+            status => Err(status_error(status)),
+        }
+    }
+
+    fn ensure_parent_collections(&self) -> Result<()> {
+        let mut parent = self
+            .url
+            .join(".")
+            .map_err(|_| "请输入完整的 WebDAV 文件地址")?;
+        let mut missing = Vec::new();
+        while !self.collection_exists(&parent)? {
+            if parent.path() == "/" {
+                return Err("WebDAV 根目录不存在，请检查服务器地址".into());
+            }
+            missing.push(parent.clone());
+            parent = parent
+                .join("..")
+                .map_err(|_| "请输入完整的 WebDAV 文件地址")?;
+        }
+        for url in missing.into_iter().rev() {
+            let response = self
+                .auth(
+                    self.client
+                        .request(reqwest::Method::from_bytes(b"MKCOL").unwrap(), url.clone()),
+                )
+                .send()
+                .map_err(network_error)?;
+            match response.status() {
+                StatusCode::CREATED => (),
+                // Another client may have created the same folder since PROPFIND.
+                StatusCode::METHOD_NOT_ALLOWED if self.collection_exists(&url)? => (),
+                StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
+                    return Err(
+                        "服务器无法创建 WebDAV 文件夹，请检查目录创建权限或手动创建父目录".into(),
+                    )
+                }
+                status => return Err(status_error(status)),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn put(&self, bytes: Vec<u8>, remote: Option<&Remote>) -> Result<()> {
+        // Some servers return 500 rather than 409 when LOCK's parent is missing.
+        if remote.is_none()
+            && self
+                .url
+                .join(".")
+                .map_err(|_| "请输入完整的 WebDAV 文件地址")?
+                .path()
+                != "/"
+        {
+            self.ensure_parent_collections()?;
+        }
+        let mut response = self.lock()?;
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::CONFLICT
+        ) {
+            self.ensure_parent_collections()?;
+            response = self.lock()?;
+        }
         if matches!(
             response.status(),
             StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
@@ -153,6 +239,58 @@ impl<'a> WebDav<'a> {
             (Err(error), _) => Err(error),
             (Ok(()), Err(_)) => Err("保险库已上传，但远端写锁释放失败，请稍后重新同步".into()),
             (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+}
+
+fn is_collection(xml: &str) -> Result<bool> {
+    use quick_xml::{
+        events::Event,
+        name::{Namespace, ResolveResult},
+        reader::NsReader,
+    };
+    let mut reader = NsReader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut depth = 0;
+    let mut roots = 0;
+    let mut resource_depth = None;
+    let mut collection = false;
+    let invalid = || "服务器返回的 WebDAV 目录信息无效".to_string();
+    loop {
+        let (namespace, event) = reader.read_resolved_event().map_err(|_| invalid())?;
+        let dav = namespace == ResolveResult::Bound(Namespace("DAV:"));
+        match event {
+            Event::Start(element) => {
+                if depth == 0 {
+                    roots += 1;
+                    if roots != 1 || !dav || element.local_name().as_ref() != "multistatus" {
+                        return Err(invalid());
+                    }
+                }
+                depth += 1;
+                if dav && element.local_name().as_ref() == "resourcetype" {
+                    resource_depth = Some(depth);
+                }
+                if dav
+                    && element.local_name().as_ref() == "collection"
+                    && resource_depth == Some(depth - 1)
+                {
+                    collection = true;
+                }
+            }
+            Event::End(_) => {
+                if depth == 0 {
+                    return Err(invalid());
+                }
+                if resource_depth == Some(depth) {
+                    resource_depth = None;
+                }
+                depth -= 1;
+            }
+            Event::DocType(_) => return Err(invalid()),
+            Event::Eof if depth == 0 && roots == 1 => return Ok(collection),
+            Event::Eof => return Err(invalid()),
+            _ => (),
         }
     }
 }

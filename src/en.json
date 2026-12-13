@@ -1,4 +1,9 @@
 {
+  "首次上传会自动创建缺失的父文件夹，需有目录创建权限。": "The first upload creates missing parent folders automatically. Folder creation permission is required.",
+  "服务器返回的 WebDAV 目录信息无效": "The server returned invalid WebDAV folder information.",
+  "远端父路径不是 WebDAV 文件夹，请检查文件地址": "The remote parent path is not a WebDAV folder. Check the file URL.",
+  "WebDAV 根目录不存在，请检查服务器地址": "The WebDAV root does not exist. Check the server URL.",
+  "服务器无法创建 WebDAV 文件夹，请检查目录创建权限或手动创建父目录": "The server could not create the WebDAV folder. Check folder creation permissions or create the parent folders manually.",
   "正在锁定保险库…": "Locking vault…",
   "重试锁定": "Retry lock",
   "保险库会话已变化，请重新同步": "The vault session changed. Sync again.",

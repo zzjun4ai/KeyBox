@@ -1894,12 +1894,13 @@ dependencies = [
 
 [[package]]
 name = "keybox"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "arboard",
  "argon2",
  "chacha20poly1305",
  "fs2",
+ "quick-xml",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "serde",

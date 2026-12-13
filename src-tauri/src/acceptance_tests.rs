@@ -672,7 +672,8 @@ fn real_https_webdav_acceptance() {
     );
     collection.created = true;
     let mut config = collection.dav.clone();
-    config.url = format!("{}vault.keybox", collection.dav.url);
+    // Only the isolated root exists; the client must create both nested folders.
+    config.url = format!("{}keybox/nested/vault.keybox", collection.dav.url);
     let first_dir = tempfile::tempdir().unwrap();
     let second_dir = tempfile::tempdir().unwrap();
     let first = test_store(first_dir.path());

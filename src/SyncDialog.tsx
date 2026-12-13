@@ -67,6 +67,7 @@ export function SyncDialog({ close, replace, synced }: {
     <form onSubmit={submit}>
       <fieldset disabled={busy || !!conflict} className="stack dialog-body">
         <p className="muted"><Cloud className="inline-icon" />{t('填写完整的远端文件地址。同步只传输加密的保险库文件。')}</p>
+        <p className="muted">{t('首次上传会自动创建缺失的父文件夹，需有目录创建权限。')}</p>
         <DavFields value={dav} saved={keepPassword} onChange={value => { setDav(value); setError(''); setMessage('') }} />
       </fieldset>
       {conflict && <div className="dialog-body conflict" role="alert">
