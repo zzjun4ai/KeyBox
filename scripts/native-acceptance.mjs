@@ -17,7 +17,7 @@ const config = join(output, 'tauri.json')
 writeFileSync(config, JSON.stringify({ identifier, productName: 'KeyBox Acceptance' }))
 process.env.NO_PROXY = [process.env.NO_PROXY, '127.0.0.1', 'localhost'].filter(Boolean).join(',')
 const results = []
-const password = 'KeyBox-native-acceptance-password'
+const password = packaged ? 'KeyBox-native-acceptance-password' : 'Aa1!b2'
 const currentDataDir = join(process.env.APPDATA, identifier)
 const legacyDataDir = join(process.env.APPDATA, 'com.keybox.desktop')
 let dataDir = packaged ? legacyDataDir : currentDataDir

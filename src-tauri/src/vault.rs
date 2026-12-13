@@ -67,8 +67,8 @@ pub struct Key {
 
 impl Key {
     pub fn create(password: &str) -> Result<Self> {
-        if password.chars().count() < 12 {
-            return Err("主密码至少需要 12 个字符".into());
+        if password.chars().count() < 6 {
+            return Err("主密码至少需要 6 个字符".into());
         }
         let mut salt = [0; 16];
         OsRng.fill_bytes(&mut salt);
@@ -166,6 +166,26 @@ pub fn write(path: &Path, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn master_password_requires_six_characters_and_reopens_existing_vault() {
+        for password in ["", "12345", "一二三四五"] {
+            assert!(Key::create(password).is_err());
+        }
+        for password in ["123456", "一二三四五六", "a longer master password"] {
+            let key = Key::create(password).unwrap();
+            let vault = Vault {
+                id: Uuid::new_v4(),
+                entries: Vec::new(),
+            };
+            let encrypted = key.seal(VAULT_MAGIC, &vault).unwrap();
+            let reopened = Key::derive(password, salt(VAULT_MAGIC, &encrypted).unwrap()).unwrap();
+            assert_eq!(
+                reopened.open::<Vault>(VAULT_MAGIC, &encrypted).unwrap().id,
+                vault.id
+            );
+        }
+    }
 
     #[test]
     fn encrypted_vault_reopens_and_authenticates_every_byte() {

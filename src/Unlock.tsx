@@ -28,8 +28,8 @@ export function Unlock({ exists, onOpen, openAppearance }: {
   async function submit(event: FormEvent) {
     event.preventDefault()
     setError('')
-    if (create && Array.from(password).length < 12) {
-      setError(t('主密码至少需要 12 个字符'))
+    if (create && Array.from(password).length < 6) {
+      setError(t('主密码至少需要 6 个字符'))
       return
     }
     if (create && password !== confirmation) {
@@ -53,7 +53,7 @@ export function Unlock({ exists, onOpen, openAppearance }: {
     <section className="unlock-panel">
       <Brand />
       <h1>{title}</h1>
-      {create && <p className="muted">{t('主密码至少 12 个字符。请妥善保管，忘记后无法找回。')}</p>}
+      {create && <p className="muted">{t('主密码至少 6 个字符。请妥善保管，忘记后无法找回。')}</p>}
       <form onSubmit={submit} className="stack">
         <fieldset disabled={busy} className="stack">
           {restore && <DavFields value={dav} onChange={setDav} />}

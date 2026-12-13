@@ -1,5 +1,28 @@
 import { expect, test, type Page } from '@playwright/test'
 
+for (const password of ['123456', '一二三四五六']) {
+  test(`creation accepts six characters and rejects five: ${password}`, async ({ page }) => {
+    await page.addInitScript(() => {
+      Object.assign(window, {
+        __TAURI_INTERNALS__: { invoke: async (command: string) => {
+          if (command === 'vault_exists') return false
+          if (command === 'open_vault') return []
+          throw new Error(command)
+        } },
+      })
+    })
+    await page.goto('/')
+    await page.getByLabel('主密码', { exact: true }).fill(Array.from(password).slice(0, 5).join(''))
+    await page.getByLabel('确认主密码', { exact: true }).fill(Array.from(password).slice(0, 5).join(''))
+    await page.getByRole('button', { name: '创建保险库', exact: true }).click()
+    await expect(page.getByRole('alert')).toContainText('主密码至少需要 6 个字符')
+    await page.getByLabel('主密码', { exact: true }).fill(password)
+    await page.getByLabel('确认主密码', { exact: true }).fill(password)
+    await page.getByRole('button', { name: '创建保险库', exact: true }).click()
+    await expect(page.getByRole('heading', { name: '你的保险库已就绪', exact: true })).toBeVisible()
+  })
+}
+
 async function fixture(page: Page) {
   await page.addInitScript(() => {
     const entry = {
