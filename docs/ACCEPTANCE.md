@@ -1,0 +1,87 @@
+# KeyBox 0.1.3 发布验收
+
+日期：2026-12-11（Asia/Shanghai）。
+
+环境：Windows 11 专业版，10.0.26300，x64；Rust 1.100.1；Node.js 22.23.3；npm 10.9.9。前端使用本机 Edge，桌面使用真实 Tauri/WebView2 和 Rust IPC。
+
+## 自动测试
+
+| 检查 | 结果 | 证据 |
+| --- | --- | --- |
+| TypeScript、Vite、Rust Release、NSIS | 通过 | [构建日志](acceptance/0.1.3/release-build.log) |
+| Rust 测试 | 13 通过；另 1 项需显式凭据的真实服务器测试默认忽略 | [日志](acceptance/0.1.3/rust-tests.log) |
+| Rust 格式和 Clippy `-D warnings` | 通过 | 使用下方命令执行 |
+| 浏览器交互 | 4 通过，无跳过、失败或重试通过 | [报告](acceptance/0.1.3/browser-tests.json) |
+| 最终安装包及真实桌面流程 | 14 项通过，含真实 HTTPS 同步 | [报告](acceptance/0.1.3/native-installer-tests.json) |
+| 真实 HTTPS WebDAV 双端流程 | 显式运行 1 项，通过 | [日志](acceptance/0.1.3/webdav-https.log) |
+| npm 漏洞审计 | 0 项 | [报告](acceptance/0.1.3/npm-audit.json) |
+| RustSec 漏洞审计 | 0 项漏洞；跨平台锁文件有非 Windows 依赖提示 | [报告](acceptance/0.1.3/rust-audit.json) |
+
+`chrono`、`proc-macro-error` 的维护提示和 `glib` 的健全性提示来自跨平台锁文件。分别执行 `cargo tree --target x86_64-pc-windows-msvc -i <包名>`，三者均不在当前 Windows 构建依赖树中。本次没有修改或声称验收 Linux/macOS 发布。
+
+最初添加的两项回归测试在修复前分别以“网络请求持有会话锁”和“恢复失败遗留设置”失败，修复后通过。后续测试还覆盖：下载及上传等待期间锁定、重新解锁后拒绝旧请求、同步期间编辑、阻止重叠同步、两端冲突选择、加密备份重开、远端删除确认、写入失败不改变内存和原文件，以及空锁占位文件恢复。
+
+浏览器测试专门检查：后端锁定尚未完成时立即移除已揭示的密码并阻止解锁、五分钟闲置自动锁定、锁定失败时保持遮蔽并重试，以及编辑、搜索、遮蔽和删除。该层使用模拟 IPC；下面的桌面验收使用真实 IPC。
+
+## 最终安装包验收
+
+测试开始前确认不存在正式保险库、既有安装记录和 KeyBox 启动项；使用独立安装目录和已知测试条目，结束后清理本次测试数据与安装记录。没有覆盖用户保险库。
+
+1. 0.1.2 安装包静默安装。
+2. 通过真实桌面 UI 创建保险库。
+3. 新建条目、磁盘保存、敏感字段遮蔽和揭示。
+4. 手动锁定后，后端拒绝秘密相关命令。
+5. 升级到最终 0.1.3 安装包，保险库字节不变；安装的程序与 Release 程序一致，仅规范化 Tauri 打包时的固定 NSIS 类型标记。
+6. 正常关闭、重启、错误密码拒绝、正确密码解锁及数据保留。
+7. 密码生成器字符组及长度边界。
+8. 动态验证码生成及条目删除。
+9. 磁盘文件为 `KEYBOX01` 加密格式，不含已知测试密码明文。
+10. 安装后的实际 Release 程序通过真实 IPC 完成 HTTPS 连接、独占写锁上传、复用加密保存的凭据及远端测试目录清理。同步设置磁盘文件为 `KEYSET01`，不包含真实账户密码明文。
+11. 真实剪贴板复制及 30 秒后清理。
+12. 清理线程保留后来复制的其他内容；测试结束恢复原剪贴板文本。
+13. 自动锁定同时关闭后端会话。
+14. 静默卸载移除程序和卸载记录，默认保留保险库。
+
+截图：[工作区](acceptance/0.1.3/workspace.png)、[锁定界面](acceptance/0.1.3/locked.png)。
+
+## 真实 HTTPS WebDAV
+
+授权地址为 `https://dav.sabernas.fnos.net:443`。通过只读 `OPTIONS` 和一级 `PROPFIND` 确认共享目录为 `/WebDAV/`；所有写入只在随机命名的 `keybox-acceptance-*` 子目录中进行，不修改既有文件。凭据仅通过测试进程环境变量传递，未写入项目或报告。
+
+已经实际观察到：有效 HTTPS 连接和 Basic 认证成功、初次加密上传成功、第二端恢复成功、文件修改会改变 ETag，但旧 `If-Match` 仍被服务器接受。这是更改上传保护方式的直接依据。
+
+随后在单独随机目录中探测独占写锁：`LOCK` 返回 200 和令牌，不带令牌的 PUT 返回 423 且原内容不变，带令牌的 PUT 返回 201，`UNLOCK` 返回 204，测试目录删除返回 204。
+
+新客户端使用独占锁及锁内内容复核，兼容该服务的不透明锁令牌。中途出现连接重置和本机直连解析失败，服务恢复后已完成**完整真实 HTTPS 双端复验**：创建独立测试目录、加密上传、错误主密码拒绝、第二端恢复、更新、拒绝旧版本与错误“文件不存在”快照覆盖、下载、两种冲突选择、加密备份解密重开，以及删除测试目录。见 [最终测试日志](acceptance/0.1.3/webdav-https.log)。
+
+## 复现命令
+
+在项目根目录运行：
+
+```powershell
+npm.cmd ci
+npm.cmd run build
+cargo test --manifest-path src-tauri/Cargo.toml --locked
+cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+npm.cmd test
+npm.cmd run test:native
+npm.cmd run tauri -- build --ci
+```
+
+`test:native` 用随机应用标识隔离数据。`npm.cmd run test:native -- --installer` 检查实际 0.1.2 → 0.1.3 安装升级，要求两个安装包位于 `src-tauri/target/release/bundle/nsis/`，并且本机没有正式安装、保险库和启动项，否则会停止。两种桌面测试会临时使用剪贴板。
+
+如果为桌面测试显式设置下方三个 WebDAV 环境变量，它还会通过真实 Release IPC 验证 HTTPS 上传和加密凭据复用，并清理自己创建的远端测试目录。账户密码不会写入报告，安装验收结束后会清理本次测试保险库及加密同步设置。
+
+真实服务器测试需先在当前 PowerShell 进程设置 `KEYBOX_ACCEPTANCE_DAV_URL`（可写父目录）、`KEYBOX_ACCEPTANCE_DAV_USER` 和 `KEYBOX_ACCEPTANCE_DAV_PASSWORD`，再运行：
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml --locked real_https_webdav_acceptance -- --ignored --nocapture
+```
+
+测试只操作自己创建的随机目录，结束时删除该目录。运行后从当前进程移除上述环境变量。
+
+## 尚未完成
+
+- 受信任 Authenticode 签名。生成自签名证书不会使发布者自动受到其他 Windows 机器信任。
+- 未执行独立密码学审计、干净虚拟机及其他 Windows 版本矩阵测试；本报告结论限于上述实际环境和用例。

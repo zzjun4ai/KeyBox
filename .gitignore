@@ -1,0 +1,11 @@
+node_modules/
+.npm-cache/
+dist/
+src-tauri/target/
+src-tauri/gen/
+test-results/
+playwright-report/
+
+# Local release packages and generated acceptance evidence
+/release/
+/docs/acceptance/
