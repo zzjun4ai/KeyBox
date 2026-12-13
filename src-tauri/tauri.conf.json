@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "KeyBox",
-  "version": "0.1.4",
-  "identifier": "com.keybox.desktop",
+  "version": "0.1.5",
+  "identifier": "zzjun4ai.keybox.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",

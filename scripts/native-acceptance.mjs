@@ -10,7 +10,7 @@ import { chromium, expect } from '@playwright/test'
 const root = resolve(import.meta.dirname, '..')
 const runId = randomUUID().replaceAll('-', '')
 const packaged = process.argv.includes('--installer')
-const identifier = packaged ? 'com.keybox.desktop' : `com.keybox.acceptance${runId}`
+const identifier = packaged ? 'zzjun4ai.keybox.desktop' : `zzjun4ai.keybox.acceptance${runId}`
 const output = join(root, 'src-tauri', 'target', 'acceptance', runId)
 mkdirSync(output, { recursive: true })
 const config = join(output, 'tauri.json')
@@ -18,8 +18,12 @@ writeFileSync(config, JSON.stringify({ identifier, productName: 'KeyBox Acceptan
 process.env.NO_PROXY = [process.env.NO_PROXY, '127.0.0.1', 'localhost'].filter(Boolean).join(',')
 const results = []
 const password = 'KeyBox-native-acceptance-password'
-const dataDir = join(process.env.APPDATA, identifier)
-assert(!existsSync(dataDir), 'the acceptance data directory must be new')
+const currentDataDir = join(process.env.APPDATA, identifier)
+const legacyDataDir = join(process.env.APPDATA, 'com.keybox.desktop')
+let dataDir = packaged ? legacyDataDir : currentDataDir
+assert(!existsSync(currentDataDir), 'the acceptance data directory must be new')
+assert(!packaged || !existsSync(legacyDataDir), 'installer acceptance must not replace a legacy vault')
+let migrationBytes
 const installDir = join(output, 'installed')
 const version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version
 const registryExists = () => execFileSync('powershell.exe', ['-NoProfile', '-Command', "Test-Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\KeyBox'"], { encoding: 'utf8', windowsHide: true }).trim() === 'True'
@@ -136,6 +140,7 @@ try {
   await stop()
   if (packaged) {
     const before = readFileSync(join(dataDir, 'vault.keybox'))
+    migrationBytes = before
     await run(join(root, 'src-tauri', 'target', 'release', 'bundle', 'nsis', `KeyBox_${version}_x64-setup.exe`), ['/S', '/NS', '/UPDATE', `/D=${installDir}`])
     assert.deepEqual(readFileSync(join(dataDir, 'vault.keybox')), before)
     const expected = readFileSync(join(root, 'src-tauri', 'target', 'release', 'keybox.exe'))
@@ -148,6 +153,14 @@ try {
     results.push(`upgrade from 0.1.2 to ${version} preserves the encrypted vault and installs the exact release binary`)
   }
   await launch()
+  if (packaged) {
+    dataDir = currentDataDir
+    await expect.poll(() => existsSync(join(dataDir, 'vault.keybox'))).toBe(true)
+    assert.deepEqual(readFileSync(join(dataDir, 'vault.keybox')), migrationBytes)
+    assert.deepEqual(readFileSync(join(legacyDataDir, 'vault.keybox')), migrationBytes)
+    writeFileSync(join(dataDir, 'acceptance-owned.json'), runId)
+    results.push('legacy vault migrates to zzjun4ai.keybox.desktop without changing its encrypted bytes or deleting the original')
+  }
   await page.getByLabel('主密码', { exact: true }).fill('wrong password')
   await page.getByRole('button', { name: '解锁保险库', exact: true }).click()
   await expect(page.getByRole('alert')).toBeVisible()
@@ -242,12 +255,16 @@ try {
       setClipboard(originalClipboard)
     }
   }
-  if (packaged && existsSync(join(dataDir, 'acceptance-owned.json')) && readFileSync(join(dataDir, 'acceptance-owned.json'), 'utf8') === runId) {
-    // Remove only the known fixture files, never recursively delete a vault directory.
-    for (const name of ['vault.keybox', 'webdav.keybox', 'instance.lock', 'acceptance-owned.json']) {
-      if (existsSync(join(dataDir, name))) unlinkSync(join(dataDir, name))
+  for (const cleanupDir of packaged ? [currentDataDir, legacyDataDir] : []) {
+    if (existsSync(join(cleanupDir, 'acceptance-owned.json')) && readFileSync(join(cleanupDir, 'acceptance-owned.json'), 'utf8') === runId) {
+      // Remove only the known fixture files, never recursively delete a vault directory.
+      for (const name of ['vault.keybox', 'webdav.keybox', 'instance.lock', 'acceptance-owned.json']) {
+        if (existsSync(join(cleanupDir, name))) unlinkSync(join(cleanupDir, name))
+      }
+      if (readdirSync(cleanupDir).length === 0) rmdirSync(cleanupDir)
     }
-    if (readdirSync(dataDir).length === 0) rmdirSync(dataDir)
-    if (!registryExists()) execFileSync('powershell.exe', ['-NoProfile', '-Command', "Remove-Item -LiteralPath 'HKCU:\\Software\\keybox\\KeyBox' -Force -ErrorAction SilentlyContinue"], { windowsHide: true })
+  }
+  if (packaged && !registryExists()) {
+    execFileSync('powershell.exe', ['-NoProfile', '-Command', "if (Test-Path -LiteralPath 'HKCU:\\Software\\keybox\\KeyBox') { Remove-Item -LiteralPath 'HKCU:\\Software\\keybox\\KeyBox' -Force }"], { windowsHide: true })
   }
 }

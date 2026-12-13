@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod dav;
+mod migration;
 mod vault;
 
 use dav::WebDav;
@@ -626,6 +627,7 @@ fn main() {
             fs2::FileExt::try_lock_exclusive(&file).map_err(|err| {
                 std::io::Error::new(err.kind(), "KeyBox 已在运行或无法锁定数据目录")
             })?;
+            migration::migrate_legacy(&dir)?;
             app.manage(Store {
                 dir,
                 session: Mutex::new(None),

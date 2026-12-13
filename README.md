@@ -45,6 +45,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 
 ## 数据与备份
 
-本地数据目录为 `%APPDATA%\com.keybox.desktop`。可在退出应用后复制其中的 `vault.keybox` 作为加密备份。冲突与下载操作生成的 `local-*.keybox` 和 `remote-*.keybox` 使用同一主密码。恢复副本时，可先备份现有文件，再在退出应用后用副本替换 `vault.keybox`。保留现有 WebDAV 设置时，下次同步会根据上一次同步的版本判断是否需要确认。
+本地保险库路径为 `%APPDATA%\zzjun4ai.keybox.desktop\vault.keybox`。可在退出应用后复制该文件作为加密备份。冲突与下载操作生成的 `local-*.keybox` 和 `remote-*.keybox` 使用同一主密码。恢复副本时，可先备份现有文件，再在退出应用后用副本替换 `vault.keybox`。保留现有 WebDAV 设置时，下次同步会根据上一次同步的版本判断是否需要确认。
+
+从旧版升级时，如果新目录没有保险库，首次启动会从 `%APPDATA%\com.keybox.desktop` 复制加密保险库、WebDAV 设置和冲突备份，保留旧目录原文件。请先退出旧版；迁移后使用新版，避免继续在旧目录编辑产生不同版本。新目录已有保险库时不会自动覆盖它。
 
 保险库使用 Argon2id 派生密钥和 XChaCha20-Poly1305 认证加密。条目、标签和备注都在密文中，WebDAV 凭据单独保存在本地加密设置文件 `webdav.keybox`。丢失主密码后无法解锁本地或远端备份。
