@@ -1,0 +1,39 @@
+[package]
+name = "keybox"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+quick-xml = "0.42"
+arboard = { version = "3", default-features = false }
+fs2 = "0.4"
+totp-rs = "5"
+dirs = "6"
+chrono = "0.4"
+
+[dev-dependencies]
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-fast", "component", "assets", "test-support"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[features]
+native-acceptance = []
+
+[patch.crates-io]
+gpui-fast-windows = { path = "vendor/gpui-fast-windows" }
+
+[workspace]
+members = ["vendor/gpui-fast-windows"]
+default-members = ["."]

@@ -1,28 +1,55 @@
 # KeyBox
 
-KeyBox 是一个用 Rust、Tauri 2、React 和 TypeScript 实现的支持中文和英文的桌面密码管理器。应用可离线运行，WebDAV 支持手动同步和可选自动上传。
+KeyBox 是一个用纯 Rust 和 GPUI-fast (`gpui-kit` + `gpui-component`) 实现的支持中文和英文的原生 GPU 加速桌面密码管理器。应用可离线运行，WebDAV 支持手动同步和可选自动上传。
 
 ## 在 Windows 上运行
 
-安装 Node.js、Rust MSVC 工具链、Microsoft C++ Build Tools 的「使用 C++ 的桌面开发」工作负载和 WebView2 Runtime。Windows 构建环境见 [Tauri 官方说明](https://v2.tauri.app/start/prerequisites/)。使用 PowerShell 在项目根目录运行：
+安装 Rust MSVC 工具链和 Microsoft C++ Build Tools 的「使用 C++ 的桌面开发」工作负载（无需 Node.js 或 WebView2）。使用 PowerShell 在项目根目录运行：
 
 ```powershell
-npm.cmd ci
-npm.cmd run tauri dev
+cargo run
 ```
 
-构建 NSIS 安装包：
+构建 Release 版本可执行文件：
 
 ```powershell
-npm.cmd run tauri build
+cargo build --release
 ```
 
-运行检查：
+打包 Windows x64 安装器（需要 NSIS 和 Visual Studio x64 可再发行运行库）：
 
 ```powershell
-npm.cmd run build
-cargo test --manifest-path src-tauri/Cargo.toml --locked
+./scripts/package-windows.ps1
 ```
+
+可用 `-Makensis` 指定 NSIS 编译器，`-CrtDll` 指定微软可再发行目录中的 x64 `vcruntime140.dll`。产物位于 `release/<版本>/KeyBox_<版本>_x64-setup.exe`；安装与卸载均保留保险库数据。
+
+
+运行测试与检查：
+
+```powershell
+cargo test --locked
+cargo clippy -p keybox --no-deps --locked --all-targets -- -D warnings
+```
+
+Windows 首屏原生键盘回归（调试构建，使用临时保险库）：
+
+```powershell
+cargo build --locked
+python scripts/native-input-smoke.py
+```
+
+该脚本通过系统键盘消息验证创建与已有保险库解锁，包含 Tab 和 Enter；不读取正式数据目录。
+
+验证实际鼠标、系统键盘及画面更新：
+
+```powershell
+cargo build --release --locked --features native-acceptance
+python scripts/physical-input-smoke.py
+```
+
+验收构建只在明确的测试参数下创建临时保险库；脚本先检查验收握手，防止误操作普通安装版。打包脚本会重新构建不带验收特性的正式版本。Windows 平台依赖的本地补丁及原因见 [调度补丁说明](vendor/gpui-fast-windows/KEYBOX_PATCH.md)。
+迁移验收范围见 [GPUI 验收记录](docs/GPUI_ACCEPTANCE.md)。
 
 ## 使用保险库
 
