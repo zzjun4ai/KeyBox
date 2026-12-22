@@ -1,16 +1,31 @@
+﻿pub mod actions;
 pub mod appearance_dialog;
 pub mod assets;
 pub mod common;
 pub mod editor;
 pub mod generator;
+pub mod keymap;
+pub mod shell;
 pub mod sync_dialog;
 pub mod theme;
 pub mod unlock;
+pub mod views;
 
 use crate::appearance::{Appearance, Palette};
+#[cfg(not(test))]
+use crate::bridge::tokio_bridge::spawn_tokio;
 use crate::i18n::{t, t_args};
-use crate::model::{blank_entry, Filter, Kind, KIND_LIST};
+use crate::infra::paths::{AppPaths, WindowState, APP_IDENTIFIER};
+use crate::infra::updater::GhRelease;
+#[cfg(not(test))]
+use crate::infra::updater::{
+    self, CheckResult, UpdaterConfig, DEFAULT_GITHUB_OWNER, DEFAULT_GITHUB_REPO,
+};
+use crate::model::{blank_entry, Filter, Kind};
 use crate::store::{Store, Summary};
+use crate::ui::actions::{
+    CheckUpdates, CloseOverlay, FocusSearch, LockVault, NewEntry, OpenSettings, TriggerSync,
+};
 use crate::ui::appearance_dialog::{AppearanceEvent, AppearanceModal};
 use crate::ui::common::*;
 use crate::ui::editor::{EditorEvent, EditorModal};
@@ -18,11 +33,12 @@ use crate::ui::generator::{GeneratorEvent, GeneratorModal};
 use crate::ui::sync_dialog::{SyncEvent, SyncModal};
 use crate::ui::theme::{apply_theme, palette_for};
 use crate::ui::unlock::{UnlockEvent, UnlockView};
+use crate::ui::views::update_dialog::{UpdateEvent, UpdateModal};
 use crate::vault::Entry;
 use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::TitleBar;
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashSet;
@@ -30,22 +46,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-actions!(keybox, [FocusSearch, LockVault, CloseOverlay]);
-
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("ctrl-k", FocusSearch, None),
-        KeyBinding::new("cmd-k", FocusSearch, None),
-        KeyBinding::new("ctrl-l", LockVault, None),
-        KeyBinding::new("cmd-l", LockVault, None),
-        KeyBinding::new("escape", CloseOverlay, None),
-    ]);
-}
-
-enum Overlay {
+pub(crate) enum Overlay {
     Editor(Entity<EditorModal>),
     Generator(Entity<GeneratorModal>),
     Sync(Entity<SyncModal>),
+    Updater(Entity<UpdateModal>),
     Remove {
         entry: Entry,
         deleting: bool,
@@ -53,16 +58,18 @@ enum Overlay {
     },
 }
 
-struct AutoSyncStatus {
-    message: String,
-    reason: String,
-    failed: bool,
+pub(crate) struct AutoSyncStatus {
+    pub(crate) message: String,
+    pub(crate) reason: String,
+    pub(crate) failed: bool,
 }
 
 pub struct KeyBoxApp {
-    store: Arc<Store>,
+    pub(crate) store: Arc<Store>,
+    pub(crate) paths: AppPaths,
+    pub(crate) is_portable: bool,
     focus_handle: FocusHandle,
-    appearance: Appearance,
+    pub(crate) appearance: Appearance,
     vault_exists: Option<bool>,
     boot_error: String,
     locking: bool,
@@ -73,32 +80,36 @@ pub struct KeyBoxApp {
     appearance_modal: Option<Entity<AppearanceModal>>,
 
     // Workspace state (Some when unlocked)
-    entries: Option<Vec<Summary>>,
-    filter: Filter,
-    search_input: Entity<InputState>,
-    selected_id: Option<Uuid>,
-    detail: Option<Entry>,
-    detail_error: String,
-    revealed_fields: HashSet<usize>,
+    pub(crate) entries: Option<Vec<Summary>>,
+    pub(crate) filter: Filter,
+    pub(crate) search_input: Entity<InputState>,
+    pub(crate) selected_id: Option<Uuid>,
+    pub(crate) detail: Option<Entry>,
+    pub(crate) detail_error: String,
+    pub(crate) revealed_fields: HashSet<usize>,
     otp_period: u64,
-    otp_code: Option<(u64, String)>,
-    otp_error: String,
-    clock_secs: u64,
+    pub(crate) otp_code: Option<(u64, String)>,
+    pub(crate) otp_error: String,
+    pub(crate) clock_secs: u64,
 
-    overlay: Option<Overlay>,
+    pub(crate) overlay: Option<Overlay>,
     notice: Option<(u64, String)>,
     notice_seq: u64,
 
     // Auto-sync state
-    sync_label: String,
-    auto_sync_status: AutoSyncStatus,
-    auto_sync_busy: bool,
+    pub(crate) sync_label: String,
+    pub(crate) auto_sync_status: AutoSyncStatus,
+    pub(crate) auto_sync_busy: bool,
     auto_sync_running: bool,
     auto_sync_queued: bool,
     auto_sync_blocked: bool,
     auto_sync_last_tick: Instant,
     auto_sync_dirty: bool,
     auto_sync_dirty_at: Instant,
+
+    // Updater state
+    pub(crate) available_update_tag: Option<String>,
+    update_candidates: Vec<GhRelease>,
 
     // Idle auto-lock
     last_activity: Instant,
@@ -107,7 +118,33 @@ pub struct KeyBoxApp {
 }
 
 impl KeyBoxApp {
+    #[allow(dead_code)]
     pub fn new(store: Arc<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let paths = AppPaths::from_unified_root(
+            APP_IDENTIFIER.to_string(),
+            store.data_dir().to_path_buf(),
+            false,
+        )
+        .unwrap_or_else(|_| AppPaths {
+            app_id: APP_IDENTIFIER.to_string(),
+            root_dir: store.data_dir().to_path_buf(),
+            config_dir: store.data_dir().join("config"),
+            themes_dir: store.data_dir().join("themes"),
+            state_dir: store.data_dir().join("state"),
+            cache_dir: store.data_dir().join("cache"),
+            logs_dir: store.data_dir().join("logs"),
+            updates_dir: store.data_dir().join("updates"),
+            is_portable: false,
+        });
+        Self::new_with_paths(store, paths, window, cx)
+    }
+
+    pub fn new_with_paths(
+        store: Arc<Store>,
+        paths: AppPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let appearance = Appearance::load(store.data_dir());
         apply_theme(appearance.theme, window, cx);
 
@@ -170,9 +207,24 @@ impl KeyBoxApp {
             view
         });
 
+        let is_portable = paths.is_portable;
+        let window_state_path = paths.window_state_file();
+        let bounds_sub = cx.observe_window_bounds(window, move |_, window, _| {
+            let bounds = window.bounds();
+            let state = WindowState {
+                width: f32::from(bounds.size.width),
+                height: f32::from(bounds.size.height),
+                maximized: window.is_maximized(),
+            };
+            state.save(&window_state_path);
+        });
+        subscriptions.push(bounds_sub);
+
         let now = now_secs();
         let app = Self {
             store,
+            paths: paths.clone(),
+            is_portable,
             focus_handle,
             appearance,
             vault_exists,
@@ -209,6 +261,8 @@ impl KeyBoxApp {
             auto_sync_last_tick: Instant::now(),
             auto_sync_dirty: false,
             auto_sync_dirty_at: Instant::now(),
+            available_update_tag: None,
+            update_candidates: Vec::new(),
             last_activity: Instant::now(),
             _subscriptions: subscriptions,
         };
@@ -225,10 +279,45 @@ impl KeyBoxApp {
         })
         .detach();
 
+        // Background GitHub Release check (non-blocking via 2-thread TokioBridge, skips during unit tests)
+        #[cfg(not(test))]
+        {
+            let cfg_path = paths.updater_file();
+            let cfg = UpdaterConfig::load(&cfg_path);
+            if cfg.auto_check {
+                let this = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let result = spawn_tokio(async move {
+                        updater::fetch_candidate_releases(
+                            DEFAULT_GITHUB_OWNER,
+                            DEFAULT_GITHUB_REPO,
+                            env!("CARGO_PKG_VERSION"),
+                            &cfg,
+                        )
+                        .await
+                    })
+                    .await;
+                    if let Ok(Ok(CheckResult::Available(list, etag))) = result {
+                        let _ = this.update(cx, |app, cx| {
+                            if let Some(tag) = etag {
+                                let mut updated_cfg = UpdaterConfig::load(&cfg_path);
+                                updated_cfg.last_etag = Some(tag);
+                                let _ = updated_cfg.save(&cfg_path);
+                            }
+                            app.available_update_tag = list.first().map(|r| r.tag_name.clone());
+                            app.update_candidates = list;
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+
         app
     }
 
-    fn record_activity(&mut self) {
+    pub(crate) fn record_activity(&mut self) {
         self.last_activity = Instant::now();
     }
 
@@ -302,6 +391,10 @@ impl KeyBoxApp {
                 v.sync_style(lang, palette);
                 cx.notify();
             }),
+            Some(Overlay::Updater(m)) => m.update(cx, |v, cx| {
+                v.sync_style(lang, palette);
+                cx.notify();
+            }),
             _ => {}
         }
     }
@@ -333,7 +426,7 @@ impl KeyBoxApp {
         cx.notify();
     }
 
-    fn lock_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn lock_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.session_generation += 1;
         self.entries = None;
         self.detail = None;
@@ -404,7 +497,7 @@ impl KeyBoxApp {
         visible.first().map(|item| item.id)
     }
 
-    fn refresh_detail_if_needed(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_detail_if_needed(&mut self, cx: &mut Context<Self>) {
         let active = self.active_id(cx);
         let Some(id) = active else {
             self.detail = None;
@@ -490,7 +583,7 @@ impl KeyBoxApp {
         self.auto_sync_dirty_at = Instant::now();
     }
 
-    fn trigger_auto_sync(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn trigger_auto_sync(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.entries.is_none()
             || (self.auto_sync_blocked && !force)
             || self.overlay.is_some()
@@ -575,7 +668,7 @@ impl KeyBoxApp {
         .detach();
     }
 
-    fn open_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let palette = palette_for(self.appearance.theme, window);
         let modal = cx.new(|_| AppearanceModal::new(self.appearance, palette));
         let sub = cx.subscribe_in(
@@ -600,7 +693,7 @@ impl KeyBoxApp {
         cx.notify();
     }
 
-    fn open_new_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_new_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let kind = match self.filter {
             Filter::Kind(k) => k,
             _ => Kind::Login,
@@ -608,7 +701,7 @@ impl KeyBoxApp {
         self.open_editor(blank_entry(kind), true, window, cx);
     }
 
-    fn open_editor(
+    pub(crate) fn open_editor(
         &mut self,
         entry: Entry,
         is_new: bool,
@@ -659,7 +752,7 @@ impl KeyBoxApp {
         cx.notify();
     }
 
-    fn open_generator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_generator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let palette = palette_for(self.appearance.theme, window);
         let modal = cx.new(|cx| {
             GeneratorModal::new(
@@ -688,7 +781,7 @@ impl KeyBoxApp {
         cx.notify();
     }
 
-    fn open_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let palette = palette_for(self.appearance.theme, window);
         let modal = cx.new(|cx| {
             SyncModal::new(
@@ -727,7 +820,31 @@ impl KeyBoxApp {
         cx.notify();
     }
 
-    fn toggle_favorite(&mut self, mut entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_updater(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let palette = palette_for(self.appearance.theme, window);
+        let paths = self.paths.clone();
+        let lang = self.appearance.language;
+        let candidates = self.update_candidates.clone();
+        let modal =
+            cx.new(|cx| UpdateModal::new(paths, lang, palette, candidates, window, cx));
+        let sub = cx.subscribe_in(&modal, window, |this, _, ev: &UpdateEvent, _, cx| {
+            match ev {
+                UpdateEvent::Close => {
+                    this.overlay = None;
+                    cx.notify();
+                }
+                UpdateEvent::AvailableTag(tag) => {
+                    this.available_update_tag = tag.clone();
+                    cx.notify();
+                }
+            }
+        });
+        self._subscriptions.push(sub);
+        self.overlay = Some(Overlay::Updater(modal));
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_favorite(&mut self, mut entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
         let was_fav = entry.favorite;
         entry.favorite = !was_fav;
         match self.store.save_entry(entry) {
@@ -748,7 +865,7 @@ impl KeyBoxApp {
         }
     }
 
-    fn copy_field(
+    pub(crate) fn copy_field(
         &mut self,
         value: String,
         secret: bool,
@@ -844,6 +961,7 @@ impl KeyBoxApp {
             Some(Overlay::Editor(m)) => !m.read(cx).is_busy(),
             Some(Overlay::Sync(m)) => !m.read(cx).is_busy(),
             Some(Overlay::Generator(_)) => true,
+            Some(Overlay::Updater(_)) => true,
             Some(Overlay::Remove { deleting, .. }) => !*deleting,
             None => false,
         };
@@ -853,914 +971,47 @@ impl KeyBoxApp {
         }
     }
 
-    fn render_sidebar(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette;
-        let lang = self.appearance.language;
-        let entries = self.entries.as_deref().unwrap_or(&[]);
-        let nav_h = self.appearance.nav_height();
-
-        let count_for = |f: Filter| -> usize {
-            entries
-                .iter()
-                .filter(|item| f.matches(&item.kind, item.favorite))
-                .count()
-        };
-
-        let make_nav = |id: &str, filter: Filter, ic: IconName, label: String, count: usize| {
-            let active = self.filter == filter;
-            let mut row = div()
-                .id(SharedString::from(id.to_owned()))
-                .w_full()
-                .h(px(nav_h))
-                .px(px(10.0))
-                .rounded(px(9.0))
-                .flex()
-                .items_center()
-                .gap(px(9.0))
-                .cursor_pointer()
-                .text_size(px(13.5));
-
-            if active {
-                row = row
-                    .bg(rgb(p.selection))
-                    .text_color(rgb(p.selection_ink))
-                    .font_weight(FontWeight::BOLD);
-            } else {
-                row = row
-                    .text_color(rgb(p.ink))
-                    .font_weight(FontWeight::MEDIUM)
-                    .hover(move |s| s.bg(rgb(p.hover)));
-            }
-
-            let ic_color = if active { p.selection_ink } else { p.muted };
-            row.child(icon(ic, 16.0, ic_color))
-                .child(div().flex_1().truncate().child(label))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(rgb(if active { p.selection_ink } else { p.muted }))
-                        .child(count.to_string()),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.record_activity();
-                    this.filter = filter;
-                    this.selected_id = None;
-                    this.refresh_detail_if_needed(cx);
-                    cx.notify();
-                }))
-        };
-
-        let mut nav = div()
-            .id("sidebar-nav")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .mb(px(4.0))
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(p.ink))
-                    .child(icon(IconName::Database, 15.0, p.ink))
-                    .child(t(lang, "保险库")),
-            )
-            .child(make_nav(
-                "nav-all",
-                Filter::All,
-                IconName::LayoutGrid,
-                t(lang, "全部条目"),
-                count_for(Filter::All),
-            ))
-            .child(make_nav(
-                "nav-fav",
-                Filter::Favorites,
-                IconName::Star,
-                t(lang, "收藏"),
-                count_for(Filter::Favorites),
-            ))
-            .child(
-                div()
-                    .mt(px(10.0))
-                    .mb(px(4.0))
-                    .mx(px(10.0))
-                    .pt(px(10.0))
-                    .border_t_1()
-                    .border_color(rgb(p.line))
-                    .text_size(px(12.0))
-                    .text_color(rgb(p.muted))
-                    .child(t(lang, "分类")),
-            );
-
-        for kind in KIND_LIST {
-            nav = nav.child(make_nav(
-                &format!("nav-kind-{}", kind.as_str()),
-                Filter::Kind(kind),
-                kind_icon(kind),
-                t(lang, kind.label()),
-                count_for(Filter::Kind(kind)),
-            ));
+    fn handle_new_entry(&mut self, _: &NewEntry, window: &mut Window, cx: &mut Context<Self>) {
+        if self.entries.is_some() && self.overlay.is_none() && self.appearance_modal.is_none() {
+            self.record_activity();
+            self.open_new_entry(window, cx);
         }
-
-        let make_bottom_btn =
-            |id: &str, ic: IconName, label: String, trailing: Option<AnyElement>| {
-                let mut el = div()
-                    .id(SharedString::from(id.to_owned()))
-                    .w_full()
-                    .h(px(nav_h))
-                    .px(px(10.0))
-                    .rounded(px(9.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .cursor_pointer()
-                    .text_size(px(13.5))
-                    .text_color(rgb(p.ink))
-                    .hover(move |s| s.bg(rgb(p.hover)))
-                    .child(icon(ic, 16.0, p.muted))
-                    .child(div().flex_1().truncate().child(label));
-                if let Some(tr) = trailing {
-                    el = el.child(tr);
-                }
-                el
-            };
-
-        let sync_dot = if !self.sync_label.is_empty() {
-            Some(
-                div()
-                    .size(px(7.0))
-                    .rounded_full()
-                    .bg(rgb(p.accent))
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
-
-        let mut bottom = div()
-            .pt(px(8.0))
-            .border_t_1()
-            .border_color(rgb(p.line))
-            .flex()
-            .flex_col()
-            .gap(px(2.0));
-
-        if !self.auto_sync_status.message.is_empty() {
-            let text = t_args(
-                lang,
-                &self.auto_sync_status.message,
-                &[("reason", t(lang, &self.auto_sync_status.reason))],
-            );
-            let color = if self.auto_sync_status.failed {
-                p.danger
-            } else {
-                p.muted
-            };
-            bottom = bottom.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(div().text_size(px(12.0)).text_color(rgb(color)).child(text))
-                    .when(self.auto_sync_status.failed, |el| {
-                        el.child(
-                            secondary_button(
-                                "retry-auto-sync",
-                                t(lang, "重试自动同步"),
-                                None,
-                                self.auto_sync_busy,
-                                p,
-                            )
-                            .h(px(30.0))
-                            .text_size(px(12.0))
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    if !this.auto_sync_busy {
-                                        this.trigger_auto_sync(true, window, cx);
-                                    }
-                                },
-                            )),
-                        )
-                    }),
-            );
-        }
-
-        bottom = bottom
-            .child(
-                make_bottom_btn(
-                    "nav-generator",
-                    IconName::KeyRound,
-                    t(lang, "密码生成器"),
-                    None,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.record_activity();
-                    this.open_generator(window, cx);
-                })),
-            )
-            .child(
-                make_bottom_btn(
-                    "nav-sync",
-                    IconName::Cloud,
-                    t(lang, "WebDAV 同步"),
-                    sync_dot,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.record_activity();
-                    this.open_sync(window, cx);
-                })),
-            )
-            .child(
-                make_bottom_btn(
-                    "nav-appearance",
-                    IconName::Settings2,
-                    t(lang, "外观设置"),
-                    None,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.record_activity();
-                    this.open_appearance(window, cx);
-                })),
-            )
-            .child(
-                make_bottom_btn(
-                    "nav-lock",
-                    IconName::LockKeyhole,
-                    t(lang, "锁定"),
-                    Some(kbd_badge("Ctrl L", p).into_any_element()),
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.lock_vault(window, cx);
-                })),
-            );
-
-        div()
-            .w(px(198.0))
-            .flex_shrink_0()
-            .h_full()
-            .bg(rgb(p.sidebar))
-            .border_r_1()
-            .border_color(rgb(p.line))
-            .p(px(10.0))
-            .flex()
-            .flex_col()
-            .child(nav)
-            .child(bottom)
     }
 
-    fn render_list(
-        &self,
-        visible: &[Summary],
-        active_id: Option<Uuid>,
-        palette: Palette,
+    fn handle_open_settings(
+        &mut self,
+        _: &OpenSettings,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let p = palette;
-        let lang = self.appearance.language;
-        let query_empty = self.search_input.read(cx).value().trim().is_empty();
-        let row_h = self.appearance.row_height();
-        let row_pad = self.appearance.row_padding();
-        let tile_sz = self.appearance.tile_size();
-
-        let mut list = div()
-            .id("entry-list-scroll")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .px(px(8.0))
-            .pb(px(8.0))
-            .flex()
-            .flex_col();
-
-        if visible.is_empty() {
-            list = list.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(12.0))
-                    .text_size(px(13.0))
-                    .text_color(rgb(p.muted))
-                    .child(if query_empty {
-                        t(lang, "这里还没有条目")
-                    } else {
-                        t(lang, "没有匹配的条目")
-                    }),
-            );
-        } else {
-            for item in visible {
-                let id = item.id;
-                let selected = active_id == Some(id);
-                let subtitle = if item.subtitle.is_empty() {
-                    t(lang, Kind::from_str(&item.kind).label())
-                } else {
-                    item.subtitle.clone()
-                };
-
-                let mut row = div()
-                    .id(SharedString::from(format!("item-{}", id)))
-                    .w_full()
-                    .min_h(px(row_h))
-                    .px(px(9.0))
-                    .py(px(row_pad))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .cursor_pointer();
-
-                if selected {
-                    row = row
-                        .rounded(px(9.0))
-                        .bg(rgb(p.selection))
-                        .text_color(rgb(p.selection_ink));
-                } else {
-                    row = row
-                        .border_b_1()
-                        .border_color(rgb(p.line))
-                        .text_color(rgb(p.ink))
-                        .hover(move |s| s.rounded(px(9.0)).bg(rgb(p.hover)));
-                }
-
-                row = row
-                    .child(tile(&item.kind, &item.title, tile_sz, false))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_size(px(13.5))
-                                    .truncate()
-                                    .child(item.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(if selected {
-                                        p.selection_ink
-                                    } else {
-                                        p.muted
-                                    }))
-                                    .truncate()
-                                    .child(subtitle),
-                            ),
-                    )
-                    .when(item.favorite, |el| {
-                        el.child(icon(IconName::Star, 14.0, 0xd4940a))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.record_activity();
-                        this.selected_id = Some(id);
-                        this.refresh_detail_if_needed(cx);
-                        cx.notify();
-                    }));
-
-                list = list.child(row);
-            }
+    ) {
+        if self.overlay.is_none() && self.appearance_modal.is_none() {
+            self.record_activity();
+            self.open_appearance(window, cx);
         }
-
-        div()
-            .w(px(290.0))
-            .flex_shrink_0()
-            .h_full()
-            .bg(rgb(p.surface))
-            .border_r_1()
-            .border_color(rgb(p.line))
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .px(px(16.0))
-                    .pt(px(14.0))
-                    .pb(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(p.ink))
-                            .child(t(lang, self.filter.label())),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(p.muted))
-                            .child(t_args(
-                                lang,
-                                "共 {count} 条",
-                                &[("count", visible.len().to_string())],
-                            )),
-                    ),
-            )
-            .child(list)
     }
 
-    fn render_inspector(
-        &self,
-        active_id: Option<Uuid>,
-        palette: Palette,
+    fn handle_trigger_sync(
+        &mut self,
+        _: &TriggerSync,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let p = palette;
-        let lang = self.appearance.language;
-        let query_empty = self.search_input.read(cx).value().trim().is_empty();
-        let total_entries = self.entries.as_ref().map_or(0, Vec::len);
-
-        let container = div()
-            .id("inspector-scroll")
-            .flex_1()
-            .min_w(px(0.0))
-            .h_full()
-            .bg(rgb(p.canvas))
-            .overflow_y_scroll();
-
-        let Some(entry) = self.detail.as_ref().filter(|e| Some(e.id) == active_id) else {
-            if active_id.is_some() {
-                let msg = if self.detail_error.is_empty() {
-                    t(lang, "正在读取条目…")
-                } else {
-                    t(lang, &self.detail_error)
-                };
-                let color = if self.detail_error.is_empty() {
-                    p.muted
-                } else {
-                    p.danger
-                };
-                return container
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(div().text_color(rgb(color)).child(msg));
-            }
-
-            let empty_icon = if !query_empty {
-                IconName::Search
-            } else {
-                IconName::KeyRound
-            };
-            let heading = if !query_empty {
-                t(lang, "未找到条目")
-            } else if total_entries > 0 {
-                t(lang, "暂无条目")
-            } else {
-                t(lang, "你的保险库已就绪")
-            };
-            let sub = if !query_empty {
-                t(lang, "试试条目名称、账号或标签。")
-            } else if total_entries > 0 {
-                t(lang, "选择其他分类或添加新条目。")
-            } else {
-                t(lang, "添加第一条记录，将登录信息和密钥保存在这里。")
-            };
-
-            return container
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(32.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .size(px(56.0))
-                                .rounded(px(16.0))
-                                .bg(rgb(p.surface))
-                                .border_1()
-                                .border_color(rgb(p.line))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon(empty_icon, 24.0, p.accent_text)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(20.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(p.ink))
-                                .child(heading),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .text_color(rgb(p.muted))
-                                .child(sub),
-                        )
-                        .when(query_empty, |el| {
-                            el.child(
-                                primary_button(
-                                    "empty-add",
-                                    t(lang, "新建条目"),
-                                    Some(IconName::Plus),
-                                    false,
-                                    p,
-                                )
-                                .mt(px(8.0))
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.record_activity();
-                                        this.open_new_entry(window, cx);
-                                    },
-                                )),
-                            )
-                        }),
-                );
-        };
-
-        let entry_for_fav = entry.clone();
-        let entry_for_edit = entry.clone();
-        let entry_for_del = entry.clone();
-        let kind = Kind::from_str(&entry.kind);
-        let default_fields = kind.default_fields();
-
-        let mut fields_card = div()
-            .w_full()
-            .rounded(px(14.0))
-            .bg(rgb(p.surface))
-            .border_1()
-            .border_color(rgb(p.line))
-            .flex()
-            .flex_col();
-
-        let mut row_count = 0usize;
-        for (index, field) in entry.fields.iter().enumerate() {
-            if field.value.is_empty() {
-                continue;
-            }
-            let shown = !field.secret || self.revealed_fields.contains(&index);
-            let display_label = if default_fields
-                .get(index)
-                .is_some_and(|(lbl, _)| *lbl == field.label)
-            {
-                t(lang, &field.label)
-            } else {
-                field.label.clone()
-            };
-            let display_val = if shown {
-                field.value.clone()
-            } else {
-                "••••••••••••".to_owned()
-            };
-            let val_to_copy = field.value.clone();
-            let is_secret = field.secret;
-
-            let mut row = div()
-                .px(px(18.0))
-                .py(px(13.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0));
-            if row_count > 0 {
-                row = row.border_t_1().border_color(rgb(p.line));
-            }
-            row_count += 1;
-
-            row = row
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.muted))
-                        .child(display_label),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(14.0))
-                                .text_color(rgb(p.ink))
-                                .when(!shown, |el| el.font_family("Consolas"))
-                                .child(display_val),
-                        )
-                        .when(is_secret, |el| {
-                            el.child(
-                                icon_button(
-                                    SharedString::from(format!("reveal-{index}")),
-                                    if shown {
-                                        IconName::EyeOff
-                                    } else {
-                                        IconName::Eye
-                                    },
-                                    p.muted,
-                                    false,
-                                    p,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.record_activity();
-                                        if this.revealed_fields.contains(&index) {
-                                            this.revealed_fields.remove(&index);
-                                        } else {
-                                            this.revealed_fields.insert(index);
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                        })
-                        .child(
-                            icon_button(
-                                SharedString::from(format!("copy-{index}")),
-                                IconName::Clipboard,
-                                p.muted,
-                                false,
-                                p,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.record_activity();
-                                    this.copy_field(val_to_copy.clone(), is_secret, window, cx);
-                                },
-                            )),
-                        ),
-                );
-            fields_card = fields_card.child(row);
+    ) {
+        if self.entries.is_some() && !self.auto_sync_busy {
+            self.record_activity();
+            self.trigger_auto_sync(true, window, cx);
         }
+    }
 
-        // TOTP row
-        let has_otp = entry
-            .fields
-            .iter()
-            .any(|f| f.label == "TOTP 密钥" && !f.value.is_empty());
-        if has_otp {
-            let period = self.clock_secs / 30;
-            let remaining = 30 - (self.clock_secs % 30);
-            let valid_code = self
-                .otp_code
-                .as_ref()
-                .filter(|(p_id, _)| *p_id == period)
-                .map(|(_, c)| c.clone());
-            let otp_text = if !self.otp_error.is_empty() {
-                t(lang, &self.otp_error)
-            } else {
-                valid_code.clone().unwrap_or_else(|| "······".to_owned())
-            };
-            let otp_copy = valid_code.clone();
-
-            let mut row = div()
-                .px(px(18.0))
-                .py(px(13.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0));
-            if row_count > 0 {
-                row = row.border_t_1().border_color(rgb(p.line));
-            }
-            row_count += 1;
-
-            row = row
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.muted))
-                        .child(t(lang, "动态验证码")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .font_family("Consolas")
-                                .text_size(px(22.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(if !self.otp_error.is_empty() {
-                                    p.danger
-                                } else {
-                                    p.accent_text
-                                }))
-                                .child(otp_text),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(rgb(p.muted))
-                                .child(t_args(
-                                    lang,
-                                    "{seconds} 秒",
-                                    &[("seconds", remaining.to_string())],
-                                )),
-                        )
-                        .child(
-                            icon_button(
-                                "copy-totp",
-                                IconName::Clipboard,
-                                p.muted,
-                                otp_copy.is_none(),
-                                p,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    if let Some(code) = &otp_copy {
-                                        this.record_activity();
-                                        this.copy_field(code.clone(), true, window, cx);
-                                    }
-                                },
-                            )),
-                        ),
-                );
-            fields_card = fields_card.child(row);
+    fn handle_check_updates(
+        &mut self,
+        _: &CheckUpdates,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_none() && self.appearance_modal.is_none() {
+            self.record_activity();
+            self.open_updater(window, cx);
         }
-
-        // Tags row
-        if !entry.tags.is_empty() {
-            let mut tags_wrap = div().flex().flex_wrap().gap(px(6.0)).pt(px(2.0));
-            for tag in &entry.tags {
-                tags_wrap = tags_wrap.child(
-                    div()
-                        .px(px(9.0))
-                        .py(px(3.0))
-                        .rounded(px(999.0))
-                        .bg(rgb(p.tag))
-                        .text_size(px(12.0))
-                        .text_color(rgb(p.ink))
-                        .child(tag.clone()),
-                );
-            }
-            let mut row = div()
-                .px(px(18.0))
-                .py(px(13.0))
-                .flex()
-                .flex_col()
-                .gap(px(6.0));
-            if row_count > 0 {
-                row = row.border_t_1().border_color(rgb(p.line));
-            }
-            row_count += 1;
-            fields_card = fields_card.child(
-                row.child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.muted))
-                        .child(t(lang, "标签")),
-                )
-                .child(tags_wrap),
-            );
-        }
-
-        // Notes row
-        if !entry.notes.is_empty() {
-            let mut row = div()
-                .px(px(18.0))
-                .py(px(13.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0));
-            if row_count > 0 {
-                row = row.border_t_1().border_color(rgb(p.line));
-            }
-            row_count += 1;
-            fields_card = fields_card.child(
-                row.child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.muted))
-                        .child(t(lang, "备注")),
-                )
-                .child(
-                    div()
-                        .text_size(px(14.0))
-                        .text_color(rgb(p.ink))
-                        .child(entry.notes.clone()),
-                ),
-            );
-        }
-
-        let updated_str = format_timestamp(entry.updated_at);
-
-        let content = div()
-            .max_w(px(740.0))
-            .w_full()
-            .mx_auto()
-            .p(px(28.0))
-            .flex()
-            .flex_col()
-            .gap(px(20.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(16.0))
-                    .child(tile(&entry.kind, &entry.title, 60.0, true))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_size(px(26.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(p.ink))
-                                    .truncate()
-                                    .child(entry.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .text_color(rgb(p.muted))
-                                    .child(t(lang, kind.label())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                icon_button(
-                                    "detail-fav",
-                                    IconName::Star,
-                                    if entry.favorite { 0xd4940a } else { p.muted },
-                                    false,
-                                    p,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.record_activity();
-                                        this.toggle_favorite(entry_for_fav.clone(), window, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                secondary_button(
-                                    "detail-edit",
-                                    t(lang, "编辑"),
-                                    Some(IconName::Pencil),
-                                    false,
-                                    p,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.record_activity();
-                                        this.open_editor(entry_for_edit.clone(), false, window, cx);
-                                    },
-                                )),
-                            ),
-                    ),
-            )
-            .when(row_count > 0, |el| el.child(fields_card))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(p.muted))
-                            .child(t_args(lang, "最近修改 {date}", &[("date", updated_str)])),
-                    )
-                    .child(
-                        text_button(
-                            "detail-remove",
-                            t(lang, "删除条目"),
-                            Some(IconName::Trash),
-                            p.danger,
-                            false,
-                            p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.record_activity();
-                            this.overlay = Some(Overlay::Remove {
-                                entry: entry_for_del.clone(),
-                                deleting: false,
-                                error: String::new(),
-                            });
-                            cx.notify();
-                        })),
-                    ),
-            );
-
-        container.child(content)
     }
 
     fn render_overlay(&self, palette: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1774,6 +1025,7 @@ impl KeyBoxApp {
                 Overlay::Editor(m) => m.clone().into_any_element(),
                 Overlay::Generator(m) => m.clone().into_any_element(),
                 Overlay::Sync(m) => m.clone().into_any_element(),
+                Overlay::Updater(m) => m.clone().into_any_element(),
                 Overlay::Remove {
                     entry,
                     deleting,
@@ -1909,18 +1161,16 @@ impl Render for KeyBoxApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette_for(self.appearance.theme, window);
         let lang = self.appearance.language;
-
         let is_unlocked = self.entries.is_some();
 
-        let title_bar = TitleBar::new().child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.0))
-                .w_full()
-                .pr(px(12.0))
-                .child(brand(true, p)),
-        );
+        let title_bar = shell::titlebar::render_titlebar(self, p, is_unlocked, window, cx);
+        let theme = cx.theme();
+        let canvas_bg = theme.background;
+        let surface_bg = theme.secondary;
+        let border_color = theme.border;
+        let ink = theme.foreground;
+        let muted = theme.muted_foreground;
+        let danger = theme.danger;
 
         let body: AnyElement = if self.vault_exists.is_none()
             || self.locking
@@ -1938,26 +1188,26 @@ impl Render for KeyBoxApp {
             let is_err = !self.lock_error.is_empty() || !self.boot_error.is_empty();
             div()
                 .flex_1()
-                .bg(rgb(p.canvas))
+                .bg(canvas_bg)
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(
                     div()
-                        .w(px(380.0))
-                        .p(px(32.0))
-                        .rounded(px(18.0))
-                        .bg(rgb(p.surface))
+                        .w(px(360.0))
+                        .p(px(24.0))
+                        .rounded(px(8.0))
+                        .bg(surface_bg)
                         .border_1()
-                        .border_color(rgb(p.line))
+                        .border_color(border_color)
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(14.0))
+                        .gap(px(12.0))
                         .child(brand(false, p))
                         .child(
                             div()
-                                .text_color(rgb(if is_err { p.danger } else { p.muted }))
+                                .text_color(if is_err { danger } else { muted })
                                 .child(status_msg),
                         )
                         .when(!self.lock_error.is_empty(), |el| {
@@ -1980,67 +1230,41 @@ impl Render for KeyBoxApp {
             let visible = self.visible_entries(cx);
             let active_id = self.active_id(cx);
 
-            let toolbar = div()
-                .h(px(56.0))
-                .flex_shrink_0()
-                .px(px(16.0))
-                .bg(rgb(p.canvas))
-                .border_b_1()
-                .border_color(rgb(p.line))
-                .flex()
-                .items_center()
-                .gap(px(14.0))
-                .child(div().w(px(182.0)).flex_shrink_0().child(brand(false, p)))
-                .child(
-                    div().flex_1().max_w(px(540.0)).child(
-                        Input::new(&self.search_input)
-                            .prefix(icon(IconName::Search, 15.0, p.muted))
-                            .suffix(kbd_badge("Ctrl K", p)),
-                    ),
-                )
-                .child(div().flex_1())
-                .child(
-                    primary_button(
-                        "toolbar-new",
-                        t(lang, "新建条目"),
-                        Some(IconName::Plus),
-                        false,
-                        p,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.record_activity();
-                        this.open_new_entry(window, cx);
-                    })),
-                );
-
             let panes = div()
                 .flex_1()
                 .min_h(px(0.0))
                 .flex()
-                .child(self.render_sidebar(p, cx))
-                .child(self.render_list(&visible, active_id, p, cx))
-                .child(self.render_inspector(active_id, p, cx));
+                .child(shell::sidebar::render_sidebar(self, p, cx))
+                .child(views::entry_list::render_entry_list(
+                    self, &visible, active_id, cx,
+                ))
+                .child(views::inspector::render_inspector(self, active_id, p, cx));
 
             div()
                 .flex_1()
                 .min_h(px(0.0))
                 .flex()
                 .flex_col()
-                .child(toolbar)
                 .child(panes)
                 .into_any_element()
         };
+
+        let status_bar = shell::status_bar::render_status_bar(self, cx);
 
         let mut root = div()
             .id("keybox-root")
             .relative()
             .size_full()
-            .bg(rgb(p.canvas))
-            .text_color(rgb(p.ink))
+            .bg(canvas_bg)
+            .text_color(ink)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::handle_focus_search))
             .on_action(cx.listener(Self::handle_lock_vault))
             .on_action(cx.listener(Self::handle_close_overlay))
+            .on_action(cx.listener(Self::handle_new_entry))
+            .on_action(cx.listener(Self::handle_open_settings))
+            .on_action(cx.listener(Self::handle_trigger_sync))
+            .on_action(cx.listener(Self::handle_check_updates))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -2051,7 +1275,8 @@ impl Render for KeyBoxApp {
             .flex()
             .flex_col()
             .child(title_bar)
-            .child(body);
+            .child(body)
+            .child(status_bar);
 
         if let Some(overlay_el) = self.render_overlay(p, cx) {
             root = root.child(overlay_el);
@@ -2061,14 +1286,14 @@ impl Render for KeyBoxApp {
             root = root.child(
                 div()
                     .absolute()
-                    .bottom(px(20.0))
-                    .right(px(20.0))
-                    .px(px(16.0))
-                    .py(px(10.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(p.ink))
-                    .text_color(rgb(p.surface))
-                    .text_size(px(13.5))
+                    .bottom(px(32.0))
+                    .right(px(16.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(ink)
+                    .text_color(surface_bg)
+                    .text_size(px(13.0))
                     .font_weight(FontWeight::MEDIUM)
                     .child(t(lang, msg)),
             );
@@ -2085,7 +1310,7 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
-fn format_timestamp(ts: u64) -> String {
+pub(crate) fn format_timestamp(ts: u64) -> String {
     DateTime::from_timestamp(ts as i64, 0)
         .map(|dt| {
             dt.with_timezone(&Local)
@@ -2182,5 +1407,29 @@ mod input_tests {
         });
         cx.run_until_parked();
         assert!(view.read_with(cx, |app, _| app.entries.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn clicking_new_item_button_in_merged_header_opens_editor(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in(dir.path().to_path_buf()).unwrap());
+        let entries = store.open_vault("fixture123".into(), true).unwrap();
+        let captured = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let capture = captured.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| KeyBoxApp::new(store, window, cx));
+            view.update(cx, |app, cx| {
+                app.on_unlocked(entries, window, cx);
+            });
+            *capture.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = captured.borrow().clone().unwrap();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.click("toolbar-new", cx);
+        });
+        assert!(view.read_with(cx, |app, _| app.overlay.is_some()));
     }
 }

@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --target ${{ matrix.target }}
+      - name: Package & Generate SHA-256
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          if ("${{ matrix.archive }}" -eq "zip") {
+            $exe = "target/${{ matrix.target }}/release/keybox.exe"
+            $out = "dist/zzjun4ai-keybox-$tag-${{ matrix.target }}.zip"
+            Compress-Archive -Path $exe -DestinationPath $out -Force
+          } else {
+            $out = "dist/zzjun4ai-keybox-$tag-${{ matrix.target }}.tar.gz"
+            tar -czf $out -C "target/${{ matrix.target }}/release" keybox
+          }
+          (Get-FileHash $out -Algorithm SHA256).Hash.ToLower() | Out-File "$out.sha256" -Encoding ascii
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

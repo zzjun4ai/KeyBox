@@ -1,5 +1,6 @@
 use crate::appearance::Palette;
 use crate::i18n::{t, Language};
+use crate::icons::{self, APP_ICON_PRESETS, PRESET_PREFIX};
 use crate::model::{blank_entry, Kind, KIND_LIST};
 use crate::store::{Store, Summary};
 use crate::ui::common::*;
@@ -50,6 +51,11 @@ pub struct EditorModal {
     next_field_id: usize,
     tags_input: Entity<InputState>,
     notes_input: Entity<TextareaState>,
+    icon_value: Option<String>,
+    icon_url_input: Entity<InputState>,
+    show_preset_picker: bool,
+    show_url_picker: bool,
+    icon_busy: bool,
     busy: bool,
     error: String,
     language: Language,
@@ -82,6 +88,9 @@ impl EditorModal {
                 .rows(3)
                 .default_value(initial.notes.clone())
         });
+        let icon_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("https://example.com/favicon.png")
+        });
 
         let mut modal = Self {
             store,
@@ -94,6 +103,11 @@ impl EditorModal {
             next_field_id: 1,
             tags_input,
             notes_input,
+            icon_value: initial.icon.clone(),
+            icon_url_input,
+            show_preset_picker: false,
+            show_url_picker: false,
+            icon_busy: false,
             busy: false,
             error: String::new(),
             language,
@@ -109,7 +123,116 @@ impl EditorModal {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.busy
+        self.busy || self.icon_busy
+    }
+
+    fn upload_icon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.icon_busy {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t(self.language, "选择图标图片").into()),
+        });
+        self.icon_busy = true;
+        self.error.clear();
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = receiver.await;
+            let result = match picked {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                    let path = paths[0].clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let bytes =
+                                std::fs::read(&path).map_err(|_| "无法读取所选图片文件".to_owned())?;
+                            icons::encode_image_bytes(&bytes)
+                        })
+                        .await
+                        .map(Some)
+                }
+                Ok(Ok(_)) => Ok(None),
+                _ => Err("无法打开文件选择器".to_owned()),
+            };
+
+            let _ = this.update_in(cx, |view, _, cx| {
+                view.icon_busy = false;
+                match result {
+                    Ok(Some(uri)) => {
+                        view.icon_value = Some(uri);
+                        view.show_preset_picker = false;
+                        view.show_url_picker = false;
+                        view.error.clear();
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        view.error = err;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_url_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_url_picker = !self.show_url_picker;
+        if self.show_url_picker {
+            self.show_preset_picker = false;
+            if self.icon_url_input.read(cx).value().trim().is_empty() {
+                let website = self
+                    .collect_fields(cx)
+                    .into_iter()
+                    .find(|f| !f.secret && !f.value.is_empty() && f.label == "网址")
+                    .map(|f| f.value.clone())
+                    .unwrap_or_default();
+                if let Some(fav_url) = icons::favicon_url_for(&website) {
+                    self.icon_url_input
+                        .update(cx, |s, cx| s.set_value(fav_url, window, cx));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn fetch_icon_from_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.icon_busy {
+            return;
+        }
+        let url = self.icon_url_input.read(cx).value().to_string();
+        if url.trim().is_empty() {
+            self.error = "请输入有效的图片 URL".into();
+            cx.notify();
+            return;
+        }
+        self.icon_busy = true;
+        self.error.clear();
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { icons::fetch_and_encode_url(&url) })
+                .await;
+            let _ = this.update_in(cx, |view, _, cx| {
+                view.icon_busy = false;
+                match result {
+                    Ok(uri) => {
+                        view.icon_value = Some(uri);
+                        view.show_url_picker = false;
+                        view.error.clear();
+                    }
+                    Err(err) => {
+                        view.error = err;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn populate_fields(
@@ -300,6 +423,7 @@ impl EditorModal {
             notes,
             favorite: self.favorite,
             updated_at: 0,
+            icon: self.icon_value.clone(),
         };
 
         self.busy = true;
@@ -401,6 +525,202 @@ impl Render for EditorModal {
             kind_grid = kind_grid.child(pill);
         }
 
+        let title_preview = self.title_input.read(cx).value().to_string();
+        let website_hint = self
+            .collect_fields(cx)
+            .into_iter()
+            .find(|f| {
+                !f.secret
+                    && !f.value.is_empty()
+                    && matches!(f.label.as_str(), "网址" | "服务" | "端点")
+            })
+            .map(|f| f.value.clone())
+            .unwrap_or_default();
+        let effective_icon = self.icon_value.clone().or_else(|| {
+            icons::match_preset(&title_preview, &website_hint)
+                .map(|preset| format!("{PRESET_PREFIX}{}", preset.id))
+        });
+        let has_custom_icon = self.icon_value.is_some();
+        let icon_disabled = busy || self.icon_busy;
+
+        let mut icon_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(field_label(t(lang, "图标"), p))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(tile(
+                        self.kind.as_str(),
+                        &title_preview,
+                        effective_icon.as_deref(),
+                        42.0,
+                        false,
+                    ))
+                    .child(
+                        secondary_button(
+                            "icon-upload",
+                            if self.icon_busy {
+                                t(lang, "处理中…")
+                            } else {
+                                t(lang, "上传图片")
+                            },
+                            Some(IconName::ImagePlus),
+                            icon_disabled,
+                            p,
+                        )
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .text_size(px(12.5))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if !this.busy && !this.icon_busy {
+                                this.upload_icon(window, cx);
+                            }
+                        })),
+                    )
+                    .child(
+                        secondary_button(
+                            "icon-presets",
+                            t(lang, "常用图标"),
+                            Some(IconName::LayoutGrid),
+                            icon_disabled,
+                            p,
+                        )
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .text_size(px(12.5))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.busy && !this.icon_busy {
+                                this.show_preset_picker = !this.show_preset_picker;
+                                if this.show_preset_picker {
+                                    this.show_url_picker = false;
+                                }
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        secondary_button(
+                            "icon-url-toggle",
+                            t(lang, "从网址获取"),
+                            Some(IconName::Globe),
+                            icon_disabled,
+                            p,
+                        )
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .text_size(px(12.5))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if !this.busy && !this.icon_busy {
+                                this.toggle_url_picker(window, cx);
+                            }
+                        })),
+                    )
+                    .when(has_custom_icon, |el| {
+                        el.child(
+                            text_button(
+                                "icon-reset",
+                                t(lang, "恢复默认"),
+                                None,
+                                p.muted,
+                                icon_disabled,
+                                p,
+                            )
+                            .h(px(32.0))
+                            .text_size(px(12.5))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.busy && !this.icon_busy {
+                                    this.icon_value = None;
+                                    cx.notify();
+                                }
+                            })),
+                        )
+                    }),
+            );
+
+        if self.show_preset_picker {
+            let mut preset_grid = div()
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(rgb(p.canvas))
+                .border_1()
+                .border_color(rgb(p.line))
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0));
+            for preset in APP_ICON_PRESETS {
+                let preset_val = format!("{PRESET_PREFIX}{}", preset.id);
+                let is_selected = self.icon_value.as_deref() == Some(preset_val.as_str());
+                let mut cell = div()
+                    .id(SharedString::from(format!("preset-{}", preset.id)))
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .text_size(px(12.0));
+                if is_selected {
+                    cell = cell
+                        .bg(rgb(p.selection))
+                        .border_color(rgb(p.accent))
+                        .text_color(rgb(p.selection_ink));
+                } else {
+                    cell = cell
+                        .bg(rgb(p.surface))
+                        .border_color(rgb(p.line))
+                        .text_color(rgb(p.ink))
+                        .hover(move |s| s.bg(rgb(p.hover)));
+                }
+                cell = cell
+                    .child(tile("custom", "", Some(&preset_val), 22.0, false))
+                    .child(preset.label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.icon_value = Some(preset_val.clone());
+                        this.show_preset_picker = false;
+                        cx.notify();
+                    }));
+                preset_grid = preset_grid.child(cell);
+            }
+            icon_section = icon_section.child(preset_grid);
+        }
+
+        if self.show_url_picker {
+            icon_section = icon_section.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.icon_url_input).disabled(icon_disabled)),
+                    )
+                    .child(
+                        primary_button(
+                            "icon-url-fetch",
+                            t(lang, "获取并保存"),
+                            None,
+                            icon_disabled,
+                            p,
+                        )
+                        .h(px(34.0))
+                        .text_size(px(12.5))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if !this.busy && !this.icon_busy {
+                                this.fetch_icon_from_url(window, cx);
+                            }
+                        })),
+                    ),
+            );
+        }
+
         body = body
             .child(
                 div()
@@ -410,6 +730,7 @@ impl Render for EditorModal {
                     .child(field_label(t(lang, "类型"), p))
                     .child(kind_grid),
             )
+            .child(icon_section)
             .child(
                 div()
                     .flex()

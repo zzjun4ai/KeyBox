@@ -50,8 +50,8 @@ impl Appearance {
 
     pub fn save(&self, dir: &Path) {
         let path = dir.join("appearance.json");
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
+        if let Ok(json) = serde_json::to_vec_pretty(self) {
+            let _ = crate::infra::paths::write_atomic(&path, &json);
         }
     }
 

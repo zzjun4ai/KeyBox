@@ -127,6 +127,7 @@ pub fn blank_entry(kind: Kind) -> Entry {
         notes: String::new(),
         favorite: false,
         updated_at: 0,
+        icon: None,
     }
 }
 

@@ -155,6 +155,7 @@ fn add_note(store: &Store, title: &str) {
             notes: "fixture secret note".into(),
             favorite: false,
             updated_at: timestamp(),
+            icon: None,
         });
         Ok(())
     })
@@ -300,6 +301,7 @@ fn orphan_settings_are_cleared_before_new_vault_and_failed_save_preserves_state(
             notes: oversized,
             favorite: false,
             updated_at: 0,
+            icon: None,
         });
         Ok(())
     })

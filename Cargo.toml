@@ -1,6 +1,6 @@
 [package]
 name = "keybox"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 
 [dependencies]
@@ -10,17 +10,30 @@ chacha20poly1305 = "0.10"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.8"
 sha2 = "0.10"
 tempfile = "3"
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = { version = "1", features = ["derive"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "stream"] }
 quick-xml = "0.42"
 arboard = { version = "3", default-features = false }
 fs2 = "0.4"
 totp-rs = "5"
-dirs = "6"
+directories = "6"
 chrono = "0.4"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "fs", "io-util", "sync", "macros"] }
+futures-util = "0.3"
+semver = "1"
+self-replace = "1.5"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+smallvec = "1"
+mimalloc = { version = "0.1", optional = true }
 
 [dev-dependencies]
 gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-fast", "component", "assets", "test-support"] }
@@ -30,6 +43,19 @@ embed-resource = "3"
 
 [features]
 native-acceptance = []
+mimalloc = ["dep:mimalloc"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release-small]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
 
 [patch.crates-io]
 gpui-fast-windows = { path = "vendor/gpui-fast-windows" }

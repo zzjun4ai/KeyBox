@@ -39,6 +39,8 @@ pub struct Entry {
     pub notes: String,
     pub favorite: bool,
     pub updated_at: u64,
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

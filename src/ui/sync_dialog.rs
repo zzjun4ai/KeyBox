@@ -409,7 +409,7 @@ impl Render for SyncModal {
                     .child(icon(IconName::Cloud, 15.0, p.muted))
                     .child(t(
                         lang,
-                        "填写 WebDAV 文件夹地址，保险库将加密保存在其中的 vault.keybox。",
+                        "填写 WebDAV 文件夹地址，所有条目与自定义图标将一并加密保存在其中的 vault.keybox。",
                     )),
             )
             .child(div().text_size(px(12.5)).text_color(rgb(p.muted)).child(t(

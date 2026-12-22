@@ -14,6 +14,7 @@ use totp_rs::{Algorithm, Secret, TOTP};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[allow(dead_code)]
 pub const APP_IDENTIFIER: &str = "zzjun4ai.keybox.desktop";
 
 pub struct Session {
@@ -30,10 +31,11 @@ pub struct Store {
 }
 
 impl Store {
+    #[allow(dead_code)]
     pub fn open_default() -> std::result::Result<Self, String> {
-        let base = dirs::data_dir().ok_or_else(|| "无法获取应用数据目录".to_owned())?;
-        let dir = base.join(APP_IDENTIFIER);
-        Self::open_in(dir)
+        let paths = crate::infra::paths::AppPaths::resolve(crate::infra::paths::APP_SLUG)
+            .map_err(|e| e.to_string())?;
+        Self::open_in(paths.root_dir)
     }
 
     pub fn open_in(dir: PathBuf) -> std::result::Result<Self, String> {
@@ -294,6 +296,7 @@ pub struct Summary {
     pub subtitle: String,
     pub tags: Vec<String>,
     pub favorite: bool,
+    pub icon: Option<String>,
 }
 
 pub fn summaries(vault: &Vault) -> Vec<Summary> {
@@ -312,6 +315,7 @@ pub fn summaries(vault: &Vault) -> Vec<Summary> {
                 .unwrap_or_default(),
             tags: entry.tags.clone(),
             favorite: entry.favorite,
+            icon: crate::icons::resolve_entry_icon(entry),
         })
         .collect();
     entries.sort_by_cached_key(|entry| entry.title.to_lowercase());
